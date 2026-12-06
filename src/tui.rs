@@ -61,7 +61,7 @@ impl DeploymentReview {
         format!(
             "Deployment review\r\n\r\nEnvironment: {environment}\r\nSSH destination: {destination}\r\n\
              Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\n\r\n\
-             Deploy (unavailable)   Backspace Back   q Quit"
+             Deploy (unavailable)   Backspace Back   c/Esc Cancel"
         )
     }
 }
@@ -121,7 +121,7 @@ fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
         match (&review, &mut revision) {
             (Some(_), _) => match key.code {
                 KeyCode::Backspace => review = None,
-                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Char('c' | 'q') => return Ok(()),
                 _ => continue,
             },
             (None, Revision::Editing(input)) => match key.code {
