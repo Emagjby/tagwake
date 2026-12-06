@@ -1,0 +1,15 @@
+# Copy this file to .tagwake/config.toml in your worktree and replace the example values.
+[staging]
+ssh_destination = "deploy@staging.example.com"
+remote_directory = "/srv/tagwake/staging"
+deploy_command = "./deploy.sh"
+verify_command = "./verify.sh"
+
+[production]
+ssh_destination = "deploy@production.example.com"
+remote_directory = "/srv/tagwake/production"
+deploy_command = "./deploy.sh"
+verify_command = "./verify.sh"
+
+[tag_publishing]
+remote = "origin"

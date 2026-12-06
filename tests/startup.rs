@@ -1,14 +1,19 @@
-use std::env;
+mod support;
+
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::Output;
+
+use support::{assert_failure, assert_root, assert_success, Fixture};
+
+const EXAMPLE_CONFIG: &str = include_str!("../examples/config.toml");
 
 #[test]
 fn starts_from_repository_root() {
     let fixture = Fixture::new();
     let repo = fixture.init_repo();
+
+    write_config(&repo, EXAMPLE_CONFIG);
 
     assert_root(fixture.tagwake(&repo).output().unwrap(), &repo);
 }
@@ -17,8 +22,8 @@ fn starts_from_repository_root() {
 fn starts_from_nested_directory() {
     let fixture = Fixture::new();
     let repo = fixture.init_repo();
-    let nested = repo.join("src").join("nested");
-    fs::create_dir_all(&nested).unwrap();
+    let nested = nested_dir(&repo);
+    write_config(&repo, EXAMPLE_CONFIG);
 
     assert_root(fixture.tagwake(&nested).output().unwrap(), &repo);
 }
@@ -55,6 +60,8 @@ fn starts_from_linked_worktree() {
             .unwrap(),
     );
 
+    write_config(&linked, EXAMPLE_CONFIG);
+
     assert_root(fixture.tagwake(&linked).output().unwrap(), &linked);
 }
 
@@ -66,9 +73,7 @@ fn reports_how_to_recover_outside_a_worktree() {
 
     let output = fixture.tagwake(&outside).output().unwrap();
 
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = assert_failure(output);
     assert!(
         stderr.contains("Run tagwake from inside a Git worktree"),
         "{stderr}"
@@ -86,88 +91,122 @@ fn reports_how_to_recover_when_git_is_unavailable() {
         .output()
         .unwrap();
 
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = assert_failure(output);
     assert!(stderr.contains("Git is unavailable"), "{stderr}");
     assert!(stderr.contains("Install Git or add it to PATH"), "{stderr}");
 }
 
-fn assert_root(output: Output, expected: &Path) {
-    let stdout = String::from_utf8(assert_success(output).stdout).unwrap();
-    let root = stdout.strip_suffix('\n').expect("expected one path line");
-    assert_eq!(
-        fs::canonicalize(root).unwrap(),
-        fs::canonicalize(expected).unwrap(),
-    );
+#[test]
+fn reports_missing_config_from_nested_directory() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    let nested = nested_dir(&repo);
+
+    let stderr = assert_config_failure(fixture.tagwake(&nested).output().unwrap(), &repo);
+    assert!(stderr.contains("Configuration file is missing"), "{stderr}");
+    assert!(stderr.contains("examples/config.toml"), "{stderr}");
 }
 
-fn assert_success(output: Output) -> Output {
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
+#[test]
+fn reports_config_read_failure_from_nested_directory() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    let nested = nested_dir(&repo);
+    write_config(&repo, b"\xff");
+
+    let stderr = assert_config_failure(fixture.tagwake(&nested).output().unwrap(), &repo);
+    assert!(stderr.contains("Could not read configuration"), "{stderr}");
 }
 
-struct Fixture {
-    path: PathBuf,
+#[test]
+fn reports_malformed_config_location_from_nested_directory() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    let nested = nested_dir(&repo);
+    write_config(&repo, "[staging\n");
+
+    let stderr = assert_config_failure(fixture.tagwake(&nested).output().unwrap(), &repo);
+    assert!(stderr.contains("Could not parse TOML"), "{stderr}");
+    assert!(stderr.contains("line 1, column 9"), "{stderr}");
 }
 
-impl Fixture {
-    fn new() -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+#[test]
+fn reports_invalid_config_fields_from_nested_directory() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    let nested = nested_dir(&repo);
+    let cases = [
+        (
+            "ssh_destination = \"deploy@staging.example.com\"",
+            "ssh_destinaton = \"deploy@staging.example.com\"",
+            "Unknown field `staging.ssh_destinaton`.",
+        ),
+        (
+            "remote_directory = \"/srv/tagwake/production\"",
+            "",
+            "Missing required field `production.remote_directory`.",
+        ),
+        (
+            "remote = \"origin\"",
+            "remote = 42",
+            "Field `tag_publishing.remote` must be a string.",
+        ),
+        (
+            "ssh_destination = \"deploy@production.example.com\"",
+            "ssh_destination = \"  \\t\"",
+            "Field `production.ssh_destination` must not be blank.",
+        ),
+        (
+            "[tag_publishing]\nremote = \"origin\"",
+            "",
+            "Missing required table `tag_publishing`.",
+        ),
+        (
+            "[staging]",
+            "unexpected = true\n[staging]",
+            "Unknown field `unexpected`.",
+        ),
+    ];
 
-        let temp_dir = fs::canonicalize(env::temp_dir()).unwrap();
-        loop {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = temp_dir.join(format!("tagwake-test-{}-{id}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self { path },
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("Could not create {}. {error}", path.display()),
-            }
-        }
+    for (original, replacement, expected_error) in cases {
+        write_config(&repo, EXAMPLE_CONFIG.replacen(original, replacement, 1));
+        let stderr = assert_config_failure(fixture.tagwake(&nested).output().unwrap(), &repo);
+        assert!(stderr.contains("Invalid configuration"), "{stderr}");
+        assert!(stderr.contains(expected_error), "{stderr}");
     }
+}
 
-    fn init_repo(&self) -> PathBuf {
-        let repo = self.path.join("repository");
-        fs::create_dir(&repo).unwrap();
-        assert_success(
-            self.command("git", &repo)
-                .args(["init", "-q", "--template="])
-                .output()
-                .unwrap(),
+fn nested_dir(repo: &Path) -> PathBuf {
+    let nested = repo.join("src").join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    nested
+}
+
+fn write_config(repo: &Path, contents: impl AsRef<[u8]>) {
+    let path = config_path(repo);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+fn config_path(repo: &Path) -> PathBuf {
+    repo.join(".tagwake").join("config.toml")
+}
+
+fn assert_config_failure(output: Output, repo: &Path) -> String {
+    let stderr = assert_failure(output);
+    let path = config_path(repo);
+    let expected = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let expected = expected.strip_prefix(r"\\?\").unwrap_or(&expected);
+        assert!(
+            stderr
+                .replace('\\', "/")
+                .contains(&expected.replace('\\', "/")),
+            "{stderr}"
         );
-        repo
     }
-
-    fn tagwake(&self, launch_dir: &Path) -> Command {
-        self.command(env!("CARGO_BIN_EXE_tagwake"), launch_dir)
-    }
-
-    fn command(&self, program: &str, launch_dir: &Path) -> Command {
-        let mut command = Command::new(program);
-        command
-            .current_dir(launch_dir)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.path.join("unused-gitconfig"))
-            .env("GIT_CEILING_DIRECTORIES", &self.path);
-        command
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+    #[cfg(not(windows))]
+    assert!(stderr.contains(expected.as_ref()), "{stderr}");
+    stderr
 }
