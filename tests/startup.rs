@@ -1,3 +1,4 @@
+mod archive;
 mod commit_selection;
 mod support;
 

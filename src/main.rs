@@ -4,6 +4,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use tagwake::startup::startup;
+use tagwake::with_commit_archive;
 
 fn main() -> ExitCode {
     match run() {
@@ -21,11 +22,13 @@ fn run() -> io::Result<()> {
     if io::stdin().is_terminal() && stdout.is_terminal() {
         let request = tui::run(&startup, &mut stdout.lock())?;
         if let Some(request) = request {
-            writeln!(
-                stdout.lock(),
-                "Deployment request approved for {}. Execution is unavailable.",
-                request.environment_name()
-            )?;
+            with_commit_archive(&startup.worktree_root, request.full_sha(), |_| {
+                writeln!(
+                    stdout.lock(),
+                    "Archive prepared for {}. Upload is unavailable.",
+                    request.environment_name()
+                )
+            })?;
         }
         Ok(())
     } else {

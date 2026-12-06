@@ -57,6 +57,10 @@ impl DeploymentRequest {
     pub(super) fn environment_name(&self) -> &'static str {
         self.environment.name()
     }
+
+    pub(super) fn full_sha(&self) -> &str {
+        &self.full_sha
+    }
 }
 
 struct Review {

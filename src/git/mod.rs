@@ -1,6 +1,10 @@
+mod archive;
+
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+
+pub use archive::with_commit_archive;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CommitSelection {
@@ -120,9 +124,14 @@ pub(crate) fn resolve_worktree_root(launch_dir: &Path) -> io::Result<PathBuf> {
 }
 
 fn git_output(launch_dir: &Path, args: &[&str]) -> io::Result<Output> {
+    git_output_to(launch_dir, args, Stdio::piped())
+}
+
+fn git_output_to(launch_dir: &Path, args: &[&str], stdout: Stdio) -> io::Result<Output> {
     Command::new("git")
         .args(args)
         .current_dir(launch_dir)
+        .stdout(stdout)
         .output()
         .map_err(|error| {
             let message = if error.kind() == io::ErrorKind::NotFound {
