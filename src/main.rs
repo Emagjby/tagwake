@@ -19,7 +19,7 @@ fn run() -> io::Result<()> {
     let startup = startup()?;
     let stdout = io::stdout();
     if io::stdin().is_terminal() && stdout.is_terminal() {
-        tui::run(&startup.config, &mut stdout.lock())
+        tui::run(&startup, &mut stdout.lock())
     } else {
         println!("{}", startup.worktree_root.display());
         Ok(())
