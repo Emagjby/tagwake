@@ -35,14 +35,15 @@ impl Environment {
     }
 }
 
-struct DeploymentReview {
+#[derive(Clone)]
+pub(super) struct DeploymentRequest {
     environment: Environment,
     ssh_destination: String,
     remote_directory: String,
     full_sha: String,
 }
 
-impl DeploymentReview {
+impl DeploymentRequest {
     fn new(environment: Environment, config: &Config, commit: &CommitSelection) -> Self {
         let target = environment.config(config);
         Self {
@@ -53,15 +54,31 @@ impl DeploymentReview {
         }
     }
 
+    pub(super) fn environment_name(&self) -> &'static str {
+        self.environment.name()
+    }
+}
+
+struct Review {
+    request: DeploymentRequest,
+    confirming_production: bool,
+}
+
+impl Review {
     fn render(&self) -> String {
-        let environment = self.environment.name();
-        let destination = terminal_text(&self.ssh_destination);
-        let directory = terminal_text(&self.remote_directory);
-        let full_sha = terminal_text(&self.full_sha);
+        let (heading, action) = if self.confirming_production {
+            ("Confirm production deployment", "y Confirm production")
+        } else {
+            ("Deployment review", "d Deploy")
+        };
+        let environment = self.request.environment_name();
+        let destination = terminal_text(&self.request.ssh_destination);
+        let directory = terminal_text(&self.request.remote_directory);
+        let full_sha = terminal_text(&self.request.full_sha);
         format!(
-            "Deployment review\r\n\r\nEnvironment: {environment}\r\nSSH destination: {destination}\r\n\
+            "{heading}\r\n\r\nEnvironment: {environment}\r\nSSH destination: {destination}\r\n\
              Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\n\r\n\
-             Deploy (unavailable)   Backspace Back   c/Esc Cancel"
+             {action}   Backspace Back   c/Esc Cancel"
         )
     }
 }
@@ -86,24 +103,40 @@ impl Revision {
     }
 }
 
-pub(super) fn run(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
+pub(super) fn run(
+    startup: &Startup,
+    output: &mut impl Write,
+) -> io::Result<Option<DeploymentRequest>> {
     enable_raw_mode()?;
-    let result =
-        execute!(output, EnterAlternateScreen, Hide).and_then(|()| interact(startup, output));
+    let mut request = None;
+    let result = execute!(output, EnterAlternateScreen, Hide).and_then(|()| {
+        let revision = Revision::resolve(&startup.worktree_root, String::new());
+        interact(startup, revision, output, event::read, |approved| {
+            request = Some(approved);
+        })
+    });
     let screen_result = execute!(output, Show, LeaveAlternateScreen);
     let raw_mode_result = disable_raw_mode();
 
-    result.and(screen_result).and(raw_mode_result)
+    result
+        .and(screen_result)
+        .and(raw_mode_result)
+        .map(|()| request)
 }
 
-fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
+fn interact(
+    startup: &Startup,
+    mut revision: Revision,
+    output: &mut impl Write,
+    mut read_event: impl FnMut() -> io::Result<Event>,
+    on_deploy: impl FnOnce(DeploymentRequest),
+) -> io::Result<()> {
     let mut active = Environment::Staging;
-    let mut revision = Revision::resolve(&startup.worktree_root, String::new());
     let mut review = None;
     draw(&startup.config, active, &revision, review.as_ref(), output)?;
 
     loop {
-        let key = match event::read()? {
+        let key = match read_event()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
             Event::Resize(_, _) => {
                 draw(&startup.config, active, &revision, review.as_ref(), output)?;
@@ -118,10 +151,26 @@ fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
             return Ok(());
         }
 
-        match (&review, &mut revision) {
-            (Some(_), _) => match key.code {
-                KeyCode::Backspace => review = None,
-                KeyCode::Char('c' | 'q') => return Ok(()),
+        let action_key = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        match (&mut review, &mut revision) {
+            (Some(current), _) => match (
+                key.code,
+                current.confirming_production,
+                current.request.environment,
+            ) {
+                (KeyCode::Backspace, true, _) => current.confirming_production = false,
+                (KeyCode::Backspace, false, _) => review = None,
+                (KeyCode::Char('c' | 'q'), _, _) => return Ok(()),
+                (KeyCode::Char('d'), false, Environment::Production) if action_key => {
+                    current.confirming_production = true;
+                }
+                (KeyCode::Char('d'), false, Environment::Staging)
+                | (KeyCode::Char('y'), true, Environment::Production)
+                    if action_key =>
+                {
+                    on_deploy(current.request.clone());
+                    return Ok(());
+                }
                 _ => continue,
             },
             (None, Revision::Editing(input)) => match key.code {
@@ -146,7 +195,10 @@ fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
                     let Ok(commit) = pin else {
                         continue;
                     };
-                    review = Some(DeploymentReview::new(active, &startup.config, commit));
+                    review = Some(Review {
+                        request: DeploymentRequest::new(active, &startup.config, commit),
+                        confirming_production: false,
+                    });
                 }
                 KeyCode::Left if active != Environment::Staging => active = Environment::Staging,
                 KeyCode::Right if active != Environment::Production => {
@@ -165,7 +217,7 @@ fn draw(
     config: &Config,
     active: Environment,
     revision: &Revision,
-    review: Option<&DeploymentReview>,
+    review: Option<&Review>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let screen = match review {
@@ -238,3 +290,6 @@ fn terminal_text(text: &str) -> String {
     }
     display
 }
+
+#[cfg(test)]
+mod tests;

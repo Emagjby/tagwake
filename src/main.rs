@@ -1,6 +1,6 @@
 mod tui;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use tagwake::startup::startup;
@@ -19,7 +19,15 @@ fn run() -> io::Result<()> {
     let startup = startup()?;
     let stdout = io::stdout();
     if io::stdin().is_terminal() && stdout.is_terminal() {
-        tui::run(&startup, &mut stdout.lock())
+        let request = tui::run(&startup, &mut stdout.lock())?;
+        if let Some(request) = request {
+            writeln!(
+                stdout.lock(),
+                "Deployment request approved for {}. Execution is unavailable.",
+                request.environment_name()
+            )?;
+        }
+        Ok(())
     } else {
         println!("{}", startup.worktree_root.display());
         Ok(())
