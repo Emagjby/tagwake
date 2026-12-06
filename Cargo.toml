@@ -4,4 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
