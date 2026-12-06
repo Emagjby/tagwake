@@ -1,3 +1,4 @@
+mod commit_selection;
 mod support;
 
 use std::fs;
