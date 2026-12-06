@@ -9,7 +9,7 @@ use crossterm::style::Print;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use tagwake::config::Config;
+use tagwake::config::{Config, DeploymentConfig};
 use tagwake::startup::Startup;
 use tagwake::{resolve_commit, CommitSelection};
 
@@ -17,6 +17,53 @@ use tagwake::{resolve_commit, CommitSelection};
 enum Environment {
     Staging,
     Production,
+}
+
+impl Environment {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Staging => "Staging",
+            Self::Production => "Production",
+        }
+    }
+
+    fn config(self, config: &Config) -> &DeploymentConfig {
+        match self {
+            Self::Staging => &config.staging,
+            Self::Production => &config.production,
+        }
+    }
+}
+
+struct DeploymentReview {
+    environment: Environment,
+    ssh_destination: String,
+    remote_directory: String,
+    full_sha: String,
+}
+
+impl DeploymentReview {
+    fn new(environment: Environment, config: &Config, commit: &CommitSelection) -> Self {
+        let target = environment.config(config);
+        Self {
+            environment,
+            ssh_destination: target.ssh_destination.clone(),
+            remote_directory: target.remote_directory.clone(),
+            full_sha: commit.full_sha.clone(),
+        }
+    }
+
+    fn render(&self) -> String {
+        let environment = self.environment.name();
+        let destination = terminal_text(&self.ssh_destination);
+        let directory = terminal_text(&self.remote_directory);
+        let full_sha = terminal_text(&self.full_sha);
+        format!(
+            "Deployment review\r\n\r\nEnvironment: {environment}\r\nSSH destination: {destination}\r\n\
+             Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\n\r\n\
+             Deploy (unavailable)   Backspace Back   q Quit"
+        )
+    }
 }
 
 enum Revision {
@@ -52,13 +99,14 @@ pub(super) fn run(startup: &Startup, output: &mut impl Write) -> io::Result<()> 
 fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
     let mut active = Environment::Staging;
     let mut revision = Revision::resolve(&startup.worktree_root, String::new());
-    draw(&startup.config, active, &revision, output)?;
+    let mut review = None;
+    draw(&startup.config, active, &revision, review.as_ref(), output)?;
 
     loop {
         let key = match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
             Event::Resize(_, _) => {
-                draw(&startup.config, active, &revision, output)?;
+                draw(&startup.config, active, &revision, review.as_ref(), output)?;
                 continue;
             }
             _ => continue,
@@ -70,8 +118,13 @@ fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
             return Ok(());
         }
 
-        match &mut revision {
-            Revision::Editing(input) => match key.code {
+        match (&review, &mut revision) {
+            (Some(_), _) => match key.code {
+                KeyCode::Backspace => review = None,
+                KeyCode::Char('q') => return Ok(()),
+                _ => continue,
+            },
+            (None, Revision::Editing(input)) => match key.code {
                 KeyCode::Enter => {
                     revision = Revision::resolve(&startup.worktree_root, mem::take(input));
                 }
@@ -88,7 +141,13 @@ fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
                 }
                 _ => continue,
             },
-            Revision::Preview { .. } => match key.code {
+            (None, Revision::Preview { pin, .. }) => match key.code {
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    let Ok(commit) = pin else {
+                        continue;
+                    };
+                    review = Some(DeploymentReview::new(active, &startup.config, commit));
+                }
                 KeyCode::Left if active != Environment::Staging => active = Environment::Staging,
                 KeyCode::Right if active != Environment::Production => {
                     active = Environment::Production;
@@ -98,7 +157,7 @@ fn interact(startup: &Startup, output: &mut impl Write) -> io::Result<()> {
                 _ => continue,
             },
         }
-        draw(&startup.config, active, &revision, output)?;
+        draw(&startup.config, active, &revision, review.as_ref(), output)?;
     }
 }
 
@@ -106,26 +165,25 @@ fn draw(
     config: &Config,
     active: Environment,
     revision: &Revision,
+    review: Option<&DeploymentReview>,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    let (selector, destination) = match active {
-        Environment::Staging => ("[Staging]   Production", &config.staging.ssh_destination),
-        Environment::Production => (
-            " Staging   [Production]",
-            &config.production.ssh_destination,
-        ),
+    let screen = match review {
+        Some(review) => review.render(),
+        None => {
+            let selector = match active {
+                Environment::Staging => "[Staging]   Production",
+                Environment::Production => " Staging   [Production]",
+            };
+            let destination = terminal_text(&active.config(config).ssh_destination);
+            let (preview, controls) = revision_preview(revision);
+            format!(
+                "{selector}\r\n\r\nSSH destination: {destination}\r\n{preview}\r\n\r\n\
+                 Uncommitted changes are excluded.\r\n\r\n{controls}"
+            )
+        }
     };
-    let destination = terminal_text(destination);
-    let (preview, controls) = revision_preview(revision);
-    execute!(
-        output,
-        MoveTo(0, 0),
-        Clear(ClearType::All),
-        Print(format!(
-            "{selector}\r\n\r\nSSH destination: {destination}\r\n{preview}\r\n\r\n\
-             Uncommitted changes are excluded.\r\n\r\n{controls}"
-        )),
-    )
+    execute!(output, MoveTo(0, 0), Clear(ClearType::All), Print(screen))
 }
 
 fn revision_preview(revision: &Revision) -> (String, &'static str) {
@@ -156,9 +214,14 @@ fn revision_preview(revision: &Revision) -> (String, &'static str) {
                     format!("No pinned commit. {details}")
                 }
             };
+            let controls = if pin.is_ok() {
+                "←/→ Select   e Edit revision   Enter Review   q Quit"
+            } else {
+                "←/→ Select   e Edit revision   q Quit"
+            };
             (
                 format!("Revision: {}\r\n{details}", terminal_text(input)),
-                "←/→ Select   e Edit revision   q Quit",
+                controls,
             )
         }
     }
