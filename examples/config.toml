@@ -1,4 +1,7 @@
 # Copy this file to .tagwake/config.toml in your worktree and replace the example values.
+# Tagwake runs deploy_command from the SSH session's initial directory and
+# appends the uploaded archive path and full commit SHA as arguments.
+
 [staging]
 ssh_destination = "deploy@staging.example.com"
 remote_directory = "/srv/tagwake/staging"
@@ -13,3 +16,4 @@ verify_command = "./verify.sh"
 
 [tag_publishing]
 remote = "origin"
+

@@ -132,14 +132,22 @@ fn character(character: char) -> KeyEvent {
 }
 
 fn target(environment: Environment) -> DeploymentConfig {
-    let (ssh_destination, remote_directory) = match environment {
-        Environment::Staging => ("deploy@staging.example.test:2222", "/srv/staging builds"),
-        Environment::Production => ("release@prod.example.test", "/srv/releases"),
+    let (ssh_destination, remote_directory, deploy_command) = match environment {
+        Environment::Staging => (
+            "deploy@staging.example.test:2222",
+            "/srv/staging builds",
+            "./deploy-staging.sh",
+        ),
+        Environment::Production => (
+            "release@prod.example.test",
+            "/srv/releases",
+            "./deploy-production.sh",
+        ),
     };
     DeploymentConfig {
         ssh_destination: ssh_destination.into(),
         remote_directory: remote_directory.into(),
-        deploy_command: "./deploy.sh".into(),
+        deploy_command: deploy_command.into(),
         verify_command: "./verify.sh".into(),
     }
 }
@@ -163,5 +171,6 @@ fn assert_requested(requests: &[DeploymentRequest], screen: &str, environment: E
     assert!(request.environment == environment);
     assert_eq!(request.ssh_destination, target.ssh_destination);
     assert_eq!(request.remote_directory, target.remote_directory);
+    assert_eq!(request.deploy_command(), target.deploy_command);
     assert_eq!(request.full_sha, PINNED_SHA);
 }

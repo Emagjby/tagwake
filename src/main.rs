@@ -1,11 +1,10 @@
 mod tui;
-mod upload;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use tagwake::startup::startup;
-use tagwake::with_commit_archive;
+use tagwake::{run_deploy_command, upload_archive, with_commit_archive};
 
 fn main() -> ExitCode {
     match run() {
@@ -25,7 +24,7 @@ fn run() -> io::Result<()> {
         if let Some(request) = request {
             let remote_archive =
                 with_commit_archive(&startup.worktree_root, request.full_sha(), |archive| {
-                    upload::upload_archive(
+                    upload_archive(
                         archive,
                         request.ssh_destination(),
                         request.remote_directory(),
@@ -36,6 +35,17 @@ fn run() -> io::Result<()> {
                 "Uploaded archive for {} to {}",
                 request.environment_name(),
                 tui::terminal_text(&remote_archive),
+            )?;
+            run_deploy_command(
+                request.ssh_destination(),
+                request.deploy_command(),
+                &remote_archive,
+                request.full_sha(),
+            )?;
+            writeln!(
+                stdout.lock(),
+                "Deploy command completed for {}",
+                request.environment_name(),
             )?;
         }
         Ok(())

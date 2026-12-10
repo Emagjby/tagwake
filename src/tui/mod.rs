@@ -40,6 +40,7 @@ pub(super) struct DeploymentRequest {
     environment: Environment,
     ssh_destination: String,
     remote_directory: String,
+    deploy_command: String,
     full_sha: String,
 }
 
@@ -50,6 +51,7 @@ impl DeploymentRequest {
             environment,
             ssh_destination: target.ssh_destination.clone(),
             remote_directory: target.remote_directory.clone(),
+            deploy_command: target.deploy_command.clone(),
             full_sha: commit.full_sha.clone(),
         }
     }
@@ -64,6 +66,10 @@ impl DeploymentRequest {
 
     pub(super) fn remote_directory(&self) -> &str {
         &self.remote_directory
+    }
+
+    pub(super) fn deploy_command(&self) -> &str {
+        &self.deploy_command
     }
 
     pub(super) fn full_sha(&self) -> &str {

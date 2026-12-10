@@ -3,6 +3,8 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+use crate::ssh::{remote_command, shell_quote};
+
 const WRITE_ARCHIVE: &str = r#"
 set -eu
 attempt=$(mktemp -d -- "$1")
@@ -21,16 +23,12 @@ printf '%s\000' "$archive"
 trap - EXIT HUP INT TERM
 "#;
 
-pub(super) fn upload_archive(
-    archive: &Path,
-    destination: &str,
-    directory: &str,
-) -> io::Result<String> {
+pub fn upload_archive(archive: &Path, destination: &str, directory: &str) -> io::Result<String> {
     upload_with_ssh(Command::new("ssh"), archive, destination, directory)
 }
 
 fn upload_with_ssh(
-    mut ssh: Command,
+    client: Command,
     archive: &Path,
     destination: &str,
     directory: &str,
@@ -40,14 +38,13 @@ fn upload_with_ssh(
     let separator = if directory.ends_with('/') { "" } else { "/" };
     let prefix = format!("{directory}{separator}.tagwake.");
     let template = format!("{prefix}XXXXXXXXXX");
-    let remote_command = format!(
+    let command = format!(
         "sh -c {} sh {} {bytes}",
         shell_quote(WRITE_ARCHIVE),
         shell_quote(&template),
     );
 
-    let output = ssh
-        .args(["-T", "--", destination, &remote_command])
+    let output = remote_command(client, destination, &command)
         .stdin(source)
         .output()
         .map_err(|error| {
@@ -82,10 +79,6 @@ fn upload_with_ssh(
         })?;
 
     Ok(path.to_owned())
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(all(test, unix))]
