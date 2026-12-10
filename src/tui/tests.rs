@@ -363,13 +363,15 @@ fn production_passes_the_last_reviewed_tag_and_remote_to_preflight() {
     let (repo, mut startup) = release_repo();
     startup.config.tag_publishing.remote = "release-mirror".into();
     git(repo.path(), &["tag", "v1.2.3"]);
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "--template="]);
     git(
         repo.path(),
         &[
             "remote",
             "add",
             "release-mirror",
-            "https://example.invalid/release.git",
+            remote.path().to_str().unwrap(),
         ],
     );
     let revision = Revision::resolve(repo.path(), String::new());
@@ -433,8 +435,132 @@ fn deployment_stops_in_preflight_when_the_reviewed_remote_is_missing() {
         screen.contains("Release tag: v1.0.1\r\nPublishing: Git remote tagwake-missing-release")
     );
     assert!(screen.contains("Stage: Preflight"));
-    assert!(screen.contains("Resolve Git publishing remote \"tagwake-missing-release\" for v1.0.1"));
+    assert!(screen.contains(
+        "Resolve Git publishing remote \"tagwake-missing-release\" for refs/tags/v1.0.1"
+    ));
     assert!(!screen.contains(DeploymentStage::Archive.label()));
+}
+
+#[test]
+fn tag_preflight_blockers_stop_deployment_before_upload() {
+    let (repo, mut startup) = release_repo();
+    startup.config.staging.ssh_destination = "invalid host name".into();
+    let commit = resolve_commit(repo.path(), None).unwrap();
+
+    // The local collision points to the very commit being deployed.
+    git(repo.path(), &["tag", "v2.0.0", &commit.full_sha]);
+    git(repo.path(), &["pack-refs", "--all"]);
+
+    let fetch_remote = tempfile::tempdir().unwrap();
+    git(
+        fetch_remote.path(),
+        &["init", "-q", "--bare", "--template="],
+    );
+    let fetch_url = fetch_remote.path().to_str().unwrap();
+    git(repo.path(), &["remote", "add", "releases", fetch_url]);
+
+    let push_remote = tempfile::tempdir().unwrap();
+    let push_url = push_remote.path().to_str().unwrap();
+    git(repo.path(), &["clone", "-q", "--bare", "--", ".", push_url]);
+    git(
+        push_remote.path(),
+        &["tag", "-a", "-m", "Published", "v2.0.1"],
+    );
+    for url in [fetch_url, push_url] {
+        git(
+            repo.path(),
+            &["remote", "set-url", "--push", "--add", "releases", url],
+        );
+    }
+
+    let missing_repo = repo.path().join("unreachable.git");
+    git(
+        repo.path(),
+        &[
+            "remote",
+            "add",
+            "unreachable",
+            missing_repo.to_str().unwrap(),
+        ],
+    );
+
+    for (plan, blocker) in [
+        (
+            ReleasePlan::Local {
+                tag: "v02.0.0".into(),
+            },
+            "must have the form vMAJOR.MINOR.PATCH",
+        ),
+        (
+            ReleasePlan::Local {
+                tag: "v2.0.0".into(),
+            },
+            "Local tag refs/tags/v2.0.0 already exists",
+        ),
+        (
+            ReleasePlan::Publish {
+                tag: "v2.0.1".into(),
+                remote: "releases".into(),
+            },
+            "Tag refs/tags/v2.0.1 already exists on Git publishing remote \"releases\"",
+        ),
+        (
+            ReleasePlan::Publish {
+                tag: "v2.0.2".into(),
+                remote: "unreachable".into(),
+            },
+            "Check tag refs/tags/v2.0.2 on Git publishing remote \"unreachable\"",
+        ),
+    ] {
+        let request = DeploymentRequest::new(Environment::Staging, &startup.config, &commit, plan);
+        let stage_started = std::cell::Cell::new(false);
+        let error = crate::deploy(repo.path(), &request, &|_| stage_started.set(true)).unwrap_err();
+        assert!(error.to_string().contains(blocker), "{error}");
+        assert!(
+            !stage_started.get(),
+            "deployment advanced beyond preflight: {error}"
+        );
+    }
+}
+
+#[test]
+fn available_tag_plans_ignore_similar_names_and_leave_refs_unchanged() {
+    let (repo, _) = release_repo();
+    git(repo.path(), &["branch", "v3.0.0"]);
+    git(repo.path(), &["tag", "v3.0.0-preview"]);
+
+    let remote = tempfile::tempdir().unwrap();
+    let url = remote.path().to_str().unwrap();
+    git(repo.path(), &["clone", "-q", "--bare", "--", ".", url]);
+    git(remote.path(), &["tag", "preview/refs/tags/v3.0.0"]);
+    git(repo.path(), &["remote", "add", "releases", url]);
+
+    let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
+    let local_before = git(repo.path(), &refs);
+    let remote_before = git(remote.path(), &refs);
+    for plan in [
+        ReleasePlan::Local {
+            tag: "v3.0.0".into(),
+        },
+        ReleasePlan::Publish {
+            tag: "v3.0.0".into(),
+            remote: "releases".into(),
+        },
+    ] {
+        preflight_release(repo.path(), &plan).unwrap();
+    }
+    assert_eq!(git(repo.path(), &refs), local_before);
+    assert_eq!(git(remote.path(), &refs), remote_before);
+}
+
+#[test]
+fn untagged_preflight_skips_git_checks() {
+    let directory = tempfile::tempdir().unwrap();
+    preflight_release(
+        &directory.path().join("missing-worktree"),
+        &ReleasePlan::Untagged,
+    )
+    .unwrap();
 }
 
 fn release_repo() -> (tempfile::TempDir, Startup) {
@@ -446,7 +572,7 @@ fn release_repo() -> (tempfile::TempDir, Startup) {
     (repo, startup)
 }
 
-fn git(path: &Path, args: &[&str]) {
+fn git(path: &Path, args: &[&str]) -> Vec<u8> {
     let output = std::process::Command::new("git")
         .current_dir(path)
         .args([
@@ -467,6 +593,7 @@ fn git(path: &Path, args: &[&str]) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    output.stdout
 }
 
 #[cfg(unix)]

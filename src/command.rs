@@ -55,6 +55,10 @@ pub(crate) struct CapturedOutput {
 }
 
 impl CapturedOutput {
+    pub(crate) fn has_stderr(&self) -> bool {
+        !self.stderr.bytes.is_empty()
+    }
+
     pub(crate) fn require_success(self, operation: &str) -> io::Result<Self> {
         if self.status.success() {
             Ok(self)
