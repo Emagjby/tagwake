@@ -563,6 +563,209 @@ fn untagged_preflight_skips_git_checks() {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn verified_releases_tag_the_pin_after_head_moves_and_preserve_project_state() {
+    let (repo, mut startup) = release_repo();
+    let worktree = repo.path();
+    let project_files = [
+        ("Cargo.toml", "[package]\nversion = \"0.1.0\"\n"),
+        ("CHANGELOG.md", "# Changes\n"),
+    ];
+    for (name, contents) in project_files {
+        std::fs::write(worktree.join(name), contents).unwrap();
+    }
+    git(worktree, &["add", "Cargo.toml", "CHANGELOG.md"]);
+    git(worktree, &["commit", "-qm", "Project files"]);
+    let pinned = resolve_commit(worktree, None).unwrap();
+
+    git(worktree, &["checkout", "-qb", "later"]);
+    git(worktree, &["commit", "-qm", "Moved HEAD", "--allow-empty"]);
+    let head_before = git(worktree, &["rev-parse", "HEAD"]);
+    let branches = [
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/heads",
+    ];
+    let branches_before = git(worktree, &branches);
+    std::fs::write(worktree.join("CHANGELOG.md"), "# Uncommitted changes\n").unwrap();
+    let status_before = git(worktree, &["status", "--porcelain"]);
+
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "--template="]);
+    git(
+        worktree,
+        &["remote", "add", "releases", remote.path().to_str().unwrap()],
+    );
+    setup_release_hooks(&mut startup, &pinned.full_sha);
+    for plan in [
+        ReleasePlan::Local {
+            tag: "v1.2.3".into(),
+        },
+        ReleasePlan::Publish {
+            tag: "v1.2.4".into(),
+            remote: "releases".into(),
+        },
+    ] {
+        let request = DeploymentRequest::new(Environment::Staging, &startup.config, &pinned, plan);
+        let tag = request.release_plan().tag().unwrap();
+        let tag_ref = format!("refs/tags/{tag}");
+        let verify_started = std::cell::Cell::new(false);
+        deploy_with_test_server(worktree, &request, &|stage| {
+            if matches!(stage, DeploymentStage::Verify) {
+                verify_started.set(true);
+                assert!(git(worktree, &["tag", "--list", tag]).is_empty());
+            }
+        })
+        .unwrap();
+        assert!(verify_started.get());
+        assert_eq!(
+            git(worktree, &["rev-parse", &tag_ref]).trim_ascii_end(),
+            pinned.full_sha.as_bytes(),
+        );
+    }
+
+    assert!(git(remote.path(), &["tag", "--list"]).is_empty());
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        git(worktree, &["symbolic-ref", "HEAD"]),
+        b"refs/heads/later\n"
+    );
+    assert_eq!(git(worktree, &branches), branches_before);
+    assert_eq!(git(worktree, &["status", "--porcelain"]), status_before);
+    assert_eq!(
+        std::fs::read(worktree.join("Cargo.toml")).unwrap(),
+        project_files[0].1.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(worktree.join("CHANGELOG.md")).unwrap(),
+        b"# Uncommitted changes\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_verification_and_untagged_deployment_create_no_tag() {
+    let (repo, mut startup) = release_repo();
+    let pinned = resolve_commit(repo.path(), None).unwrap();
+    setup_release_hooks(&mut startup, &pinned.full_sha);
+
+    let untagged = DeploymentRequest::new(
+        Environment::Staging,
+        &startup.config,
+        &pinned,
+        ReleasePlan::Untagged,
+    );
+    deploy_with_test_server(repo.path(), &untagged, &|stage| {
+        assert!(!matches!(stage, DeploymentStage::Tag));
+    })
+    .unwrap();
+    assert!(git(repo.path(), &["tag", "--list"]).is_empty());
+
+    startup.config.staging.verify_command = "sh -c 'exit 47' sh".into();
+    let tagged = DeploymentRequest::new(
+        Environment::Staging,
+        &startup.config,
+        &pinned,
+        ReleasePlan::Local {
+            tag: "v1.2.3".into(),
+        },
+    );
+    let error = deploy_with_test_server(repo.path(), &tagged, &|stage| {
+        assert!(!matches!(stage, DeploymentStage::Tag));
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("Exit status: 47"), "{error}");
+    assert!(git(repo.path(), &["tag", "--list"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn tag_creation_preserves_collisions_that_appear_after_preflight() {
+    let (repo, mut startup) = release_repo();
+    let worktree = repo.path();
+    let pinned = resolve_commit(worktree, None).unwrap();
+    git(
+        worktree,
+        &["commit", "-qm", "Different commit", "--allow-empty"],
+    );
+    let head = git(worktree, &["rev-parse", "HEAD"]);
+    setup_release_hooks(&mut startup, &pinned.full_sha);
+
+    for (tag, target) in [("v1.2.3", "HEAD"), ("v1.2.4", pinned.full_sha.as_str())] {
+        let request = DeploymentRequest::new(
+            Environment::Staging,
+            &startup.config,
+            &pinned,
+            ReleasePlan::Local { tag: tag.into() },
+        );
+        let error = deploy_with_test_server(worktree, &request, &|stage| {
+            if matches!(stage, DeploymentStage::Verify) {
+                git(worktree, &["tag", tag, target]);
+            }
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("reference already exists"),
+            "{error}"
+        );
+        let expected = if target == "HEAD" {
+            head.trim_ascii_end()
+        } else {
+            target.as_bytes()
+        };
+        assert_eq!(
+            git(worktree, &["rev-parse", &format!("refs/tags/{tag}")]).trim_ascii_end(),
+            expected,
+        );
+    }
+
+    let request = DeploymentRequest::new(
+        Environment::Staging,
+        &startup.config,
+        &pinned,
+        ReleasePlan::Local {
+            tag: "v1.2.5".into(),
+        },
+    );
+    let tag_ref = "refs/tags/v1.2.5";
+    let missing = "refs/tags/missing";
+    let error = deploy_with_test_server(worktree, &request, &|stage| {
+        if matches!(stage, DeploymentStage::Verify) {
+            git(worktree, &["symbolic-ref", tag_ref, missing]);
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        git(worktree, &["symbolic-ref", tag_ref]).trim_ascii_end(),
+        missing.as_bytes(),
+    );
+}
+
+#[cfg(unix)]
+fn setup_release_hooks(startup: &mut Startup, pinned_sha: &str) {
+    let target = &mut startup.config.staging;
+    target.remote_directory = ".".into();
+    target.deploy_command = r#"sh -c 'test -s "$1" && printf "%s\n" "$2" > served-sha' sh"#.into();
+    target.verify_command =
+        format!(r#"sh -c 'test "$1" = "$2" && test "$(cat served-sha)" = "$2"' sh {pinned_sha}"#);
+}
+
+#[cfg(unix)]
+fn deploy_with_test_server(
+    worktree: &Path,
+    request: &DeploymentRequest,
+    report: &dyn Fn(DeploymentStage),
+) -> io::Result<()> {
+    let server = tempfile::tempdir()?;
+    crate::deploy_using_ssh(worktree, request, report, || {
+        let mut client = fake_ssh();
+        client.current_dir(server.path());
+        client
+    })
+}
+
 fn release_repo() -> (tempfile::TempDir, Startup) {
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "-q", "--template="]);

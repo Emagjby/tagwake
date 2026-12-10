@@ -55,6 +55,10 @@ pub(crate) struct CapturedOutput {
 }
 
 impl CapturedOutput {
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        self.status.code()
+    }
+
     pub(crate) fn has_stderr(&self) -> bool {
         !self.stderr.bytes.is_empty()
     }

@@ -23,11 +23,17 @@ pub(super) fn show(
     let (heading, status) = match &result {
         Ok(()) => ("Verified", ExitCode::SUCCESS),
         Err(_) if matches!(stage, DeploymentStage::Verify) => ("Unverified", ExitCode::FAILURE),
+        Err(_) if matches!(stage, DeploymentStage::Tag) => {
+            ("Tag creation failed", ExitCode::FAILURE)
+        }
         Err(_) => ("Deployment failed", ExitCode::FAILURE),
     };
     let heading = format!("{heading} {}", request.environment_name());
     let mut details = String::new();
     if let Err(error) = result {
+        if matches!(stage, DeploymentStage::Tag) {
+            details.push_str("Deployment verified.\n");
+        }
         details.push_str(&format!("Stage: {}\n", stage.name()));
         if let Some(failure) = error
             .get_ref()

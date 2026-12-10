@@ -13,25 +13,86 @@ pub enum ReleasePlan {
     Publish { tag: String, remote: String },
 }
 
+impl ReleasePlan {
+    pub fn tag(&self) -> Option<&str> {
+        match self {
+            Self::Untagged => None,
+            Self::Local { tag } | Self::Publish { tag, .. } => Some(tag),
+        }
+    }
+}
+
 /// Verifies that the planned tag is available locally and at every push destination.
 pub fn preflight_release(worktree_root: &Path, plan: &ReleasePlan) -> io::Result<()> {
-    let (tag, remote) = match plan {
-        ReleasePlan::Untagged => return Ok(()),
-        ReleasePlan::Local { tag } => (tag, None),
-        ReleasePlan::Publish { tag, remote } => (tag, Some(remote)),
+    let Some(tag) = plan.tag() else {
+        return Ok(());
     };
+    let tag_ref = release_tag_ref(tag)?;
+    check_local_tag(worktree_root, &tag_ref)?;
+    if let ReleasePlan::Publish { remote, .. } = plan {
+        check_remote_tag(worktree_root, remote, &tag_ref)?;
+    }
+    Ok(())
+}
+
+/// Creates a local release tag for a verified commit without replacing an existing tag.
+pub fn create_release_tag(worktree_root: &Path, tag: &str, full_sha: &str) -> io::Result<()> {
+    let tag_ref = release_tag_ref(tag)?;
+    if !matches!(full_sha.len(), 40 | 64)
+        || !full_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || full_sha.bytes().all(|byte| byte == b'0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Creating a release tag requires the full Git commit SHA.",
+        ));
+    }
+
+    // Some Git versions treat a dangling symbolic ref as absent during update-ref.
+    let operation = format!("Check whether release tag {tag} is a symbolic ref");
+    let output = capture(
+        Command::new("git")
+            .args(["symbolic-ref", "--quiet", "--no-recurse", &tag_ref])
+            .current_dir(worktree_root)
+            .stdin(Stdio::null()),
+        Stdio::null(),
+        &operation,
+    )?;
+    match output.exit_code() {
+        Some(0) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Release tag {tag} already exists as a symbolic ref."),
+            ));
+        }
+        Some(1) => {}
+        _ => {
+            output.require_success(&operation)?;
+        }
+    }
+
+    // An empty expected value requires the ref to be absent when Git locks it.
+    let operation = format!("Create release tag {tag} on {full_sha}");
+    capture(
+        Command::new("git")
+            .args(["update-ref", "--no-deref", &tag_ref, full_sha, ""])
+            .current_dir(worktree_root)
+            .stdin(Stdio::null()),
+        Stdio::piped(),
+        &operation,
+    )?
+    .require_success(&operation)?;
+    Ok(())
+}
+
+fn release_tag_ref(tag: &str) -> io::Result<String> {
     if !tag.starts_with('v') || ReleaseVersion::parse(tag).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Release tag {tag:?} must have the form vMAJOR.MINOR.PATCH."),
         ));
     }
-    let tag_ref = format!("refs/tags/{tag}");
-    check_local_tag(worktree_root, &tag_ref)?;
-    if let Some(remote) = remote {
-        check_remote_tag(worktree_root, remote, &tag_ref)?;
-    }
-    Ok(())
+    Ok(format!("refs/tags/{tag}"))
 }
 
 fn check_local_tag(worktree_root: &Path, tag_ref: &str) -> io::Result<()> {

@@ -6,7 +6,8 @@ use std::process::{Command, ExitCode};
 
 use tagwake::startup::startup;
 use tagwake::{
-    deploy_with_ssh, preflight_release, upload_with_ssh, verify_with_ssh, with_commit_archive,
+    create_release_tag, deploy_with_ssh, preflight_release, upload_with_ssh, verify_with_ssh,
+    with_commit_archive,
 };
 
 use tui::{DeploymentRequest, DeploymentStage};
@@ -39,13 +40,22 @@ fn deploy(
     request: &DeploymentRequest,
     report: &dyn Fn(DeploymentStage),
 ) -> io::Result<()> {
+    deploy_using_ssh(worktree_root, request, report, deployment_ssh)
+}
+
+fn deploy_using_ssh(
+    worktree_root: &Path,
+    request: &DeploymentRequest,
+    report: &dyn Fn(DeploymentStage),
+    ssh: impl Fn() -> Command,
+) -> io::Result<()> {
     preflight_release(worktree_root, request.release_plan())?;
 
     report(DeploymentStage::Archive);
     let remote_archive = with_commit_archive(worktree_root, request.full_sha(), |archive| {
         report(DeploymentStage::Upload);
         upload_with_ssh(
-            deployment_ssh(),
+            ssh(),
             archive,
             request.ssh_destination(),
             request.remote_directory(),
@@ -54,7 +64,7 @@ fn deploy(
 
     report(DeploymentStage::Deploy);
     deploy_with_ssh(
-        deployment_ssh(),
+        ssh(),
         request.ssh_destination(),
         request.deploy_command(),
         &remote_archive,
@@ -63,11 +73,17 @@ fn deploy(
 
     report(DeploymentStage::Verify);
     verify_with_ssh(
-        deployment_ssh(),
+        ssh(),
         request.ssh_destination(),
         request.verify_command(),
         request.full_sha(),
-    )
+    )?;
+
+    if let Some(tag) = request.release_plan().tag() {
+        report(DeploymentStage::Tag);
+        create_release_tag(worktree_root, tag, request.full_sha())?;
+    }
+    Ok(())
 }
 
 fn deployment_ssh() -> Command {
