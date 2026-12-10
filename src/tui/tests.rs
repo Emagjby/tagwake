@@ -9,7 +9,7 @@ const PINNED_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
 #[test]
 fn staging_deploy_sends_the_reviewed_snapshot() {
-    let (result, requests, screen) = drive(&[key(KeyCode::Enter), character('d')]);
+    let (result, requests, screen) = drive(&[key(KeyCode::Enter), character('d'), character('q')]);
 
     result.unwrap();
     assert_requested(&requests, &screen, Environment::Staging);
@@ -22,6 +22,7 @@ fn production_confirmation_sends_the_reviewed_snapshot() {
         key(KeyCode::Enter),
         character('d'),
         character('y'),
+        character('q'),
     ]);
 
     result.unwrap();
@@ -113,12 +114,10 @@ fn slow_deployment_redraws_and_consumes_input_without_starting_again() {
             &startup,
             revision,
             &mut output,
+            (100, 30),
             |timeout| {
                 let Some(timeout) = timeout else {
-                    return keys
-                        .next()
-                        .map(|key| Some(Event::Key(key)))
-                        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof));
+                    return Ok(Some(Event::Key(keys.next().unwrap_or(character('q')))));
                 };
                 if let Some(event) = running_events.next() {
                     return Ok(Some(event));
@@ -157,7 +156,102 @@ fn slow_deployment_redraws_and_consumes_input_without_starting_again() {
     assert!(upload < deploy && deploy < verify);
 }
 
-fn drive(keys: &[KeyEvent]) -> (io::Result<()>, Vec<DeploymentRequest>, String) {
+#[cfg(unix)]
+#[test]
+fn command_failure_shows_stage_status_and_both_streams() {
+    let (status, requests, screen) = drive_with(
+        &[key(KeyCode::Enter), character('d'), character('q')],
+        |request, report| {
+            report(DeploymentStage::Deploy);
+            tagwake::deploy_with_ssh(
+                fake_ssh(),
+                request.ssh_destination(),
+                r#"sh -c 'printf progress; printf "try restarting the service\033[2J" >&2; exit 47' sh"#,
+                "archive.tar",
+                request.full_sha(),
+            )
+        },
+    );
+
+    assert_eq!(status.unwrap(), ExitCode::FAILURE);
+    assert_requested(&requests, &screen, Environment::Staging);
+    assert!(screen.contains("Deployment failed Staging\r\nStage: Deploy"));
+    assert!(screen.contains("Exit status: 47"));
+    assert!(screen.contains("stderr:\r\ntry restarting the service\\u{1b}[2J"));
+    assert!(screen.contains("stdout:\r\nprogress"));
+    assert!(!screen.contains("Verified Staging"));
+}
+
+#[cfg(unix)]
+#[test]
+fn verifier_mismatch_shows_unverified_and_preserves_diagnostics() {
+    let (status, requests, screen) = drive_with(
+        &[key(KeyCode::Enter), character('d'), character('q')],
+        |request, report| {
+            report(DeploymentStage::Deploy);
+            report(DeploymentStage::Verify);
+            tagwake::verify_with_ssh(
+                fake_ssh(),
+                request.ssh_destination(),
+                r#"sh -c 'served=ffffffffffffffffffffffffffffffffffffffff
+                    if [ "$served" != "$1" ]; then
+                        printf "SHA mismatch: served %s\n" "$served" >&2
+                        exit 65
+                    fi' sh"#,
+                request.full_sha(),
+            )
+        },
+    );
+
+    assert_eq!(status.unwrap(), ExitCode::FAILURE);
+    assert_requested(&requests, &screen, Environment::Staging);
+    assert!(screen.contains("Unverified Staging\r\nStage: Verification"));
+    assert!(screen.contains("Exit status: 65"));
+    assert!(screen.contains("SHA mismatch: served ffffffffffffffffffffffffffffffffffffffff"));
+    assert!(screen.contains(PINNED_SHA));
+    assert!(!screen.contains("Verified Staging"));
+}
+
+#[test]
+fn launch_error_names_the_failed_stage() {
+    let fixture = tempfile::tempdir().unwrap();
+    let (status, _, screen) = drive_with(
+        &[key(KeyCode::Enter), character('d'), character('q')],
+        |request, report| {
+            report(DeploymentStage::Deploy);
+            tagwake::deploy_with_ssh(
+                std::process::Command::new(fixture.path().join("missing-ssh")),
+                request.ssh_destination(),
+                request.deploy_command(),
+                "archive.tar",
+                request.full_sha(),
+            )
+        },
+    );
+
+    assert_eq!(status.unwrap(), ExitCode::FAILURE);
+    assert!(screen.contains("Stage: Deploy"));
+    assert!(screen.contains("Launch error:"));
+}
+
+#[cfg(unix)]
+fn fake_ssh() -> std::process::Command {
+    let mut client = std::process::Command::new("sh");
+    client.args(["-c", r#"exec sh -c "$4""#, "ssh"]);
+    client
+}
+
+fn drive(keys: &[KeyEvent]) -> (io::Result<ExitCode>, Vec<DeploymentRequest>, String) {
+    drive_with(keys, |_, report| {
+        report(DeploymentStage::Verify);
+        Ok(())
+    })
+}
+
+fn drive_with(
+    keys: &[KeyEvent],
+    runner: impl FnOnce(&DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()> + Send,
+) -> (io::Result<ExitCode>, Vec<DeploymentRequest>, String) {
     let (startup, revision) = preview();
     let mut keys = keys.iter().copied();
     let mut requests = Vec::new();
@@ -168,6 +262,7 @@ fn drive(keys: &[KeyEvent]) -> (io::Result<()>, Vec<DeploymentRequest>, String) 
             &startup,
             revision,
             &mut output,
+            (100, 30),
             |timeout| {
                 if let Some(timeout) = timeout {
                     thread::sleep(timeout);
@@ -178,9 +273,10 @@ fn drive(keys: &[KeyEvent]) -> (io::Result<()>, Vec<DeploymentRequest>, String) 
                     .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
             },
             |request| {
-                Deployment::start(scope, request, |request, _| {
+                Deployment::start(scope, request, move |request, report| {
+                    let result = runner(&request, report);
                     requests.push(request);
-                    Ok(())
+                    result
                 })
             },
         )

@@ -1,11 +1,13 @@
 pub mod config;
 pub mod startup;
 
+mod command;
 mod deploy;
 mod git;
 mod ssh;
 mod upload;
 
+pub use command::CommandFailure;
 pub use deploy::{
     run_deploy_command, run_verify_command, run_with_ssh as deploy_with_ssh, verify_with_ssh,
 };

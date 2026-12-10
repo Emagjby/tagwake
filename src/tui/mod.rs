@@ -1,6 +1,9 @@
+mod result;
+
 use std::io::{self, Write};
 use std::mem;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::Duration;
@@ -10,7 +13,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, size, Clear, ClearType, EnterAlternateScreen,
+    LeaveAlternateScreen,
 };
 use tagwake::config::{Config, DeploymentConfig};
 use tagwake::startup::Startup;
@@ -139,6 +143,15 @@ pub(super) enum DeploymentStage {
 }
 
 impl DeploymentStage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Archive => "Archive",
+            Self::Upload => "Upload",
+            Self::Deploy => "Deploy",
+            Self::Verify => "Verification",
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Archive => "Creating archive",
@@ -187,7 +200,8 @@ pub(super) fn run(
     startup: &Startup,
     output: &mut impl Write,
     runner: impl FnOnce(DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()> + Send,
-) -> io::Result<()> {
+) -> io::Result<ExitCode> {
+    let screen_size = size()?;
     thread::scope(|scope| {
         enable_raw_mode()?;
         let result = execute!(output, EnterAlternateScreen, Hide).and_then(|()| {
@@ -196,6 +210,7 @@ pub(super) fn run(
                 startup,
                 revision,
                 output,
+                screen_size,
                 |timeout| match timeout {
                     Some(timeout) if !event::poll(timeout)? => Ok(None),
                     _ => event::read().map(Some),
@@ -205,7 +220,7 @@ pub(super) fn run(
         });
         let screen_result = execute!(output, Show, LeaveAlternateScreen);
         let raw_mode_result = disable_raw_mode();
-        result.and(screen_result).and(raw_mode_result)
+        result.and_then(|status| screen_result.and(raw_mode_result).map(|()| status))
     })
 }
 
@@ -213,9 +228,10 @@ fn interact<'scope>(
     startup: &Startup,
     mut revision: Revision,
     output: &mut impl Write,
+    mut screen_size: (u16, u16),
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
     start_deploy: impl FnOnce(DeploymentRequest) -> io::Result<Deployment<'scope>>,
-) -> io::Result<()> {
+) -> io::Result<ExitCode> {
     let mut active = Environment::Staging;
     let mut review = None;
     draw(&startup.config, active, &revision, review.as_ref(), output)?;
@@ -223,7 +239,8 @@ fn interact<'scope>(
     loop {
         let key = match read_event(None)? {
             Some(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
-            Some(Event::Resize(_, _)) => {
+            Some(Event::Resize(width, height)) => {
+                screen_size = (width, height);
                 draw(&startup.config, active, &revision, review.as_ref(), output)?;
                 continue;
             }
@@ -233,7 +250,7 @@ fn interact<'scope>(
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
 
         let action_key = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
@@ -245,7 +262,7 @@ fn interact<'scope>(
             ) {
                 (KeyCode::Backspace, true, _) => current.confirming_production = false,
                 (KeyCode::Backspace, false, _) => review = None,
-                (KeyCode::Char('c' | 'q'), _, _) => return Ok(()),
+                (KeyCode::Char('c' | 'q'), _, _) => return Ok(ExitCode::SUCCESS),
                 (KeyCode::Char('d'), false, Environment::Production) if action_key => {
                     current.confirming_production = true;
                 }
@@ -254,7 +271,15 @@ fn interact<'scope>(
                     if action_key =>
                 {
                     let deployment = start_deploy(current.request.clone())?;
-                    return monitor_deployment(deployment, &current.request, output, read_event);
+                    let request = &current.request;
+                    let (stage, outcome) = monitor_deployment(
+                        deployment,
+                        request,
+                        output,
+                        &mut screen_size,
+                        &mut read_event,
+                    )?;
+                    return result::show(request, stage, outcome, output, screen_size, read_event);
                 }
                 _ => continue,
             },
@@ -290,7 +315,7 @@ fn interact<'scope>(
                     active = Environment::Production;
                 }
                 KeyCode::Char('e') => revision = Revision::Editing(String::new()),
-                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Char('q') => return Ok(ExitCode::SUCCESS),
                 _ => continue,
             },
         }
@@ -302,8 +327,9 @@ fn monitor_deployment(
     mut deployment: Deployment<'_>,
     request: &DeploymentRequest,
     output: &mut impl Write,
-    mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
-) -> io::Result<()> {
+    screen_size: &mut (u16, u16),
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+) -> io::Result<(DeploymentStage, io::Result<()>)> {
     draw_deployment(output, request, deployment.stage)?;
     loop {
         match deployment.updates.try_recv() {
@@ -311,10 +337,13 @@ fn monitor_deployment(
                 deployment.stage = stage;
                 draw_deployment(output, request, stage)?;
             }
-            Err(TryRecvError::Disconnected) => return deployment.finish(),
+            Err(TryRecvError::Disconnected) => return Ok((deployment.stage, deployment.finish())),
             Err(TryRecvError::Empty) => {
                 let redraw = match read_event(Some(Duration::from_millis(50)))? {
-                    Some(Event::Resize(_, _)) => true,
+                    Some(Event::Resize(width, height)) => {
+                        *screen_size = (width, height);
+                        true
+                    }
                     Some(Event::Key(key)) => {
                         key.kind == KeyEventKind::Press
                             && key.code == KeyCode::Char('l')
@@ -340,7 +369,7 @@ fn draw_deployment(
     let stage = stage.label();
     let screen = format!(
         "Deploying to {environment}\r\n\r\nPinned commit:\r\n{sha}\r\n\r\n\
-         {stage}\r\n\r\nCtrl+L Redraw   Tagwake exits when the deployment finishes"
+         {stage}\r\n\r\nCtrl+L Redraw   Results appear when the deployment finishes"
     );
     execute!(output, MoveTo(0, 0), Clear(ClearType::All), Print(screen))
 }

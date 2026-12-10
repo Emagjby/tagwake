@@ -1,8 +1,8 @@
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
-use super::git_output_to;
+use crate::command::capture;
 
 /// Creates a temporary tar archive of the reviewed commit and lends its path
 /// to the caller for the duration of the callback.
@@ -29,17 +29,16 @@ pub fn with_commit_archive<T>(
                 format!("Could not create a temporary deployment archive. {error}"),
             )
         })?;
-    let output = git_output_to(
-        worktree_root,
-        &["archive", "--format=tar", full_sha, "--"],
+    let operation = format!("Archive Git commit {full_sha}");
+    capture(
+        Command::new("git")
+            .args(["archive", "--format=tar", full_sha, "--"])
+            .current_dir(worktree_root)
+            .stdin(Stdio::null()),
         Stdio::from(archive.as_file().try_clone()?),
-    )?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "Could not archive Git commit {full_sha}.\n{}",
-            String::from_utf8_lossy(&output.stderr).trim_end(),
-        )));
-    }
+        &operation,
+    )?
+    .require_success(&operation)?;
 
     use_archive(archive.path())
 }

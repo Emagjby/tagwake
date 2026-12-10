@@ -1,8 +1,9 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use crate::command::capture;
 use crate::ssh::{remote_command, shell_quote};
 
 const WRITE_ARCHIVE: &str = r#"
@@ -45,25 +46,17 @@ pub fn upload_with_ssh(
         shell_quote(&template),
     );
 
-    let output = remote_command(client, destination, &command)
-        .stdin(source)
-        .output()
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("Could not run SSH for {destination:?}. {error}"),
-            )
-        })?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "Could not upload the archive to {destination:?} ({}).\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim_end(),
-        )));
-    }
+    let operation = format!("Upload archive to {destination:?}");
+    let output = capture(
+        remote_command(client, destination, &command).stdin(source),
+        Stdio::piped(),
+        &operation,
+    )?
+    .require_success(&operation)?;
 
-    let path = std::str::from_utf8(&output.stdout)
-        .ok()
+    let path = (!output.stdout.truncated)
+        .then(|| std::str::from_utf8(&output.stdout.bytes).ok())
+        .flatten()
         .and_then(|stdout| stdout.strip_suffix('\0'))
         .filter(|path| {
             path.strip_prefix(&prefix)
@@ -71,15 +64,11 @@ pub fn upload_with_ssh(
                 .is_some_and(|suffix| {
                     suffix.len() == 10 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
                 })
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("SSH returned an invalid archive path for {destination:?}."),
-            )
-        })?;
-
-    Ok(path.to_owned())
+        });
+    match path {
+        Some(path) => Ok(path.to_owned()),
+        None => Err(output.invalid_output(&operation, "SSH returned an invalid archive path.")),
+    }
 }
 
 #[cfg(all(test, unix))]

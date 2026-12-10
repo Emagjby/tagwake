@@ -1,6 +1,7 @@
 use std::io;
 use std::process::{Command, Stdio};
 
+use crate::command::capture;
 use crate::ssh::{remote_command, shell_quote};
 
 pub fn run_deploy_command(
@@ -61,22 +62,13 @@ fn run_remote_command(
     command: &str,
     operation: &str,
 ) -> io::Result<()> {
-    let status = remote_command(client, destination, command)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("{operation} on {destination:?} could not start SSH. {error}"),
-            )
-        })?;
-
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "{operation} on {destination:?} failed ({status}).",
-        )));
-    }
-
+    let operation = format!("{operation} on {destination:?}");
+    capture(
+        remote_command(client, destination, command).stdin(Stdio::null()),
+        Stdio::piped(),
+        &operation,
+    )?
+    .require_success(&operation)?;
     Ok(())
 }
 
