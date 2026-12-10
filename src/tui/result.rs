@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crossterm::cursor::MoveTo;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{Clear, ClearType};
@@ -81,9 +81,6 @@ pub(super) fn show(
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('q') => return Ok(status),
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            return Ok(status);
-                        }
                         KeyCode::Up if offset > 0 => offset -= 1,
                         KeyCode::Down if offset < last => offset += 1,
                         KeyCode::PageUp if offset > 0 => offset = offset.saturating_sub(page),

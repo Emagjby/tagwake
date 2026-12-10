@@ -8,3 +8,6 @@ crossterm = { version = "0.29", default-features = false, features = ["events", 
 tempfile = "3"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+

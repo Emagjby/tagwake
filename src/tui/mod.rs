@@ -1,4 +1,5 @@
 mod result;
+mod terminal;
 
 use std::io::{self, Write};
 use std::mem;
@@ -8,14 +9,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::Duration;
 
-use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::cursor::MoveTo;
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::style::Print;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, size, Clear, ClearType, EnterAlternateScreen,
-    LeaveAlternateScreen,
-};
+use crossterm::terminal::{size, Clear, ClearType};
 use tagwake::config::{Config, DeploymentConfig};
 use tagwake::startup::Startup;
 use tagwake::{resolve_commit, CommitSelection};
@@ -201,27 +199,25 @@ pub(super) fn run(
     output: &mut impl Write,
     runner: impl FnOnce(DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()> + Send,
 ) -> io::Result<ExitCode> {
+    let mut events = terminal::Events::new()?;
     let screen_size = size()?;
-    thread::scope(|scope| {
-        enable_raw_mode()?;
-        let result = execute!(output, EnterAlternateScreen, Hide).and_then(|()| {
+    let result = thread::scope(|scope| {
+        terminal::with_terminal(output, |output| {
             let revision = Revision::resolve(&startup.worktree_root, String::new());
             interact(
                 startup,
                 revision,
                 output,
                 screen_size,
-                |timeout| match timeout {
-                    Some(timeout) if !event::poll(timeout)? => Ok(None),
-                    _ => event::read().map(Some),
-                },
+                |timeout| events.read(timeout),
                 |request| Deployment::start(scope, request, runner),
             )
-        });
-        let screen_result = execute!(output, Show, LeaveAlternateScreen);
-        let raw_mode_result = disable_raw_mode();
-        result.and_then(|status| screen_result.and(raw_mode_result).map(|()| status))
-    })
+        })
+    });
+    match result {
+        Err(error) if terminal::is_interrupt(&error) => Ok(ExitCode::from(130)),
+        result => result,
+    }
 }
 
 fn interact<'scope>(
@@ -247,9 +243,7 @@ fn interact<'scope>(
             _ => continue,
         };
 
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
+        if key.code == KeyCode::Esc {
             return Ok(ExitCode::SUCCESS);
         }
 
