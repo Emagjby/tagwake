@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use crossterm::event::KeyEvent;
 use tagwake::config::TagPublishingConfig;
 
@@ -51,7 +53,7 @@ fn opening_review_going_back_or_canceling_does_not_send_a_request() {
 }
 
 #[test]
-fn production_requires_a_new_confirmation_after_deploy() {
+fn production_requires_explicit_confirmation() {
     let right = key(KeyCode::Right);
     let open = key(KeyCode::Enter);
     let deploy = character('d');
@@ -86,7 +88,107 @@ fn production_requires_a_new_confirmation_after_deploy() {
     }
 }
 
+#[test]
+fn slow_deployment_redraws_and_consumes_input_without_starting_again() {
+    let (startup, revision) = preview();
+    let mut keys = [key(KeyCode::Enter), character('d')].into_iter();
+    let mut running_events = [
+        Event::Key(character('d')),
+        Event::Key(key(KeyCode::Enter)),
+        Event::Key(character('d')),
+        Event::Key(character('q')),
+        Event::Resize(100, 30),
+        Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+    ]
+    .into_iter();
+    let (release_worker, wait_for_input) = mpsc::channel();
+    let mut release_worker = Some(release_worker);
+    let mut requests = Vec::new();
+    let mut output = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    thread::scope(|scope| {
+        let requests = &mut requests;
+        interact(
+            &startup,
+            revision,
+            &mut output,
+            |timeout| {
+                let Some(timeout) = timeout else {
+                    return keys
+                        .next()
+                        .map(|key| Some(Event::Key(key)))
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof));
+                };
+                if let Some(event) = running_events.next() {
+                    return Ok(Some(event));
+                }
+                if let Some(release) = release_worker.take() {
+                    release.send(()).unwrap();
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                thread::sleep(timeout);
+                Ok(None)
+            },
+            |request| {
+                Deployment::start(scope, request, move |request, report| {
+                    requests.push(request);
+                    wait_for_input
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(io::Error::other)?;
+                    report(DeploymentStage::Upload);
+                    report(DeploymentStage::Deploy);
+                    report(DeploymentStage::Verify);
+                    Ok(())
+                })
+            },
+        )
+    })
+    .unwrap();
+
+    let screen = String::from_utf8(output).unwrap();
+    assert_requested(&requests, &screen, Environment::Staging);
+    assert_eq!(screen.matches(DeploymentStage::Archive.label()).count(), 3);
+    let upload = screen.find(DeploymentStage::Upload.label()).unwrap();
+    let deploy = screen.find(DeploymentStage::Deploy.label()).unwrap();
+    let verify = screen.find(DeploymentStage::Verify.label()).unwrap();
+    assert!(upload < deploy && deploy < verify);
+}
+
 fn drive(keys: &[KeyEvent]) -> (io::Result<()>, Vec<DeploymentRequest>, String) {
+    let (startup, revision) = preview();
+    let mut keys = keys.iter().copied();
+    let mut requests = Vec::new();
+    let mut output = Vec::new();
+    let result = thread::scope(|scope| {
+        let requests = &mut requests;
+        interact(
+            &startup,
+            revision,
+            &mut output,
+            |timeout| {
+                if let Some(timeout) = timeout {
+                    thread::sleep(timeout);
+                    return Ok(None);
+                }
+                keys.next()
+                    .map(|key| Some(Event::Key(key)))
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            },
+            |request| {
+                Deployment::start(scope, request, |request, _| {
+                    requests.push(request);
+                    Ok(())
+                })
+            },
+        )
+    });
+    (result, requests, String::from_utf8(output).unwrap())
+}
+
+fn preview() -> (Startup, Revision) {
     let startup = Startup {
         worktree_root: Default::default(),
         config: Config {
@@ -106,21 +208,7 @@ fn drive(keys: &[KeyEvent]) -> (io::Result<()>, Vec<DeploymentRequest>, String) 
             branch: Some("candidate".into()),
         }),
     };
-    let mut keys = keys.iter().copied();
-    let mut requests = Vec::new();
-    let mut output = Vec::new();
-    let result = interact(
-        &startup,
-        revision,
-        &mut output,
-        || {
-            keys.next()
-                .map(Event::Key)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
-        },
-        |request| requests.push(request),
-    );
-    (result, requests, String::from_utf8(output).unwrap())
+    (startup, revision)
 }
 
 fn key(code: KeyCode) -> KeyEvent {

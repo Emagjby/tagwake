@@ -1,6 +1,9 @@
 use std::io::{self, Write};
 use std::mem;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::{self, Scope, ScopedJoinHandle};
+use std::time::Duration;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -127,42 +130,100 @@ impl Revision {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DeploymentStage {
+    Archive,
+    Upload,
+    Deploy,
+    Verify,
+}
+
+impl DeploymentStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Archive => "Creating archive",
+            Self::Upload => "Uploading archive",
+            Self::Deploy => "Running deploy command",
+            Self::Verify => "Verifying deployment",
+        }
+    }
+}
+
+struct Deployment<'scope> {
+    updates: Receiver<DeploymentStage>,
+    worker: ScopedJoinHandle<'scope, io::Result<()>>,
+    stage: DeploymentStage,
+}
+
+impl<'scope> Deployment<'scope> {
+    fn start<'env>(
+        scope: &'scope Scope<'scope, 'env>,
+        request: DeploymentRequest,
+        runner: impl FnOnce(DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()>
+            + Send
+            + 'scope,
+    ) -> io::Result<Self> {
+        let (send, updates) = mpsc::channel();
+        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+            runner(request, &|stage| {
+                let _ = send.send(stage);
+            })
+        })?;
+        Ok(Self {
+            updates,
+            worker,
+            stage: DeploymentStage::Archive,
+        })
+    }
+
+    fn finish(self) -> io::Result<()> {
+        self.worker
+            .join()
+            .map_err(|_| io::Error::other("Deployment worker panicked."))?
+    }
+}
+
 pub(super) fn run(
     startup: &Startup,
     output: &mut impl Write,
-) -> io::Result<Option<DeploymentRequest>> {
-    enable_raw_mode()?;
-    let mut request = None;
-    let result = execute!(output, EnterAlternateScreen, Hide).and_then(|()| {
-        let revision = Revision::resolve(&startup.worktree_root, String::new());
-        interact(startup, revision, output, event::read, |approved| {
-            request = Some(approved);
-        })
-    });
-    let screen_result = execute!(output, Show, LeaveAlternateScreen);
-    let raw_mode_result = disable_raw_mode();
-
-    result
-        .and(screen_result)
-        .and(raw_mode_result)
-        .map(|()| request)
+    runner: impl FnOnce(DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()> + Send,
+) -> io::Result<()> {
+    thread::scope(|scope| {
+        enable_raw_mode()?;
+        let result = execute!(output, EnterAlternateScreen, Hide).and_then(|()| {
+            let revision = Revision::resolve(&startup.worktree_root, String::new());
+            interact(
+                startup,
+                revision,
+                output,
+                |timeout| match timeout {
+                    Some(timeout) if !event::poll(timeout)? => Ok(None),
+                    _ => event::read().map(Some),
+                },
+                |request| Deployment::start(scope, request, runner),
+            )
+        });
+        let screen_result = execute!(output, Show, LeaveAlternateScreen);
+        let raw_mode_result = disable_raw_mode();
+        result.and(screen_result).and(raw_mode_result)
+    })
 }
 
-fn interact(
+fn interact<'scope>(
     startup: &Startup,
     mut revision: Revision,
     output: &mut impl Write,
-    mut read_event: impl FnMut() -> io::Result<Event>,
-    on_deploy: impl FnOnce(DeploymentRequest),
+    mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+    start_deploy: impl FnOnce(DeploymentRequest) -> io::Result<Deployment<'scope>>,
 ) -> io::Result<()> {
     let mut active = Environment::Staging;
     let mut review = None;
     draw(&startup.config, active, &revision, review.as_ref(), output)?;
 
     loop {
-        let key = match read_event()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => key,
-            Event::Resize(_, _) => {
+        let key = match read_event(None)? {
+            Some(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
+            Some(Event::Resize(_, _)) => {
                 draw(&startup.config, active, &revision, review.as_ref(), output)?;
                 continue;
             }
@@ -192,8 +253,8 @@ fn interact(
                 | (KeyCode::Char('y'), true, Environment::Production)
                     if action_key =>
                 {
-                    on_deploy(current.request.clone());
-                    return Ok(());
+                    let deployment = start_deploy(current.request.clone())?;
+                    return monitor_deployment(deployment, &current.request, output, read_event);
                 }
                 _ => continue,
             },
@@ -235,6 +296,53 @@ fn interact(
         }
         draw(&startup.config, active, &revision, review.as_ref(), output)?;
     }
+}
+
+fn monitor_deployment(
+    mut deployment: Deployment<'_>,
+    request: &DeploymentRequest,
+    output: &mut impl Write,
+    mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+) -> io::Result<()> {
+    draw_deployment(output, request, deployment.stage)?;
+    loop {
+        match deployment.updates.try_recv() {
+            Ok(stage) => {
+                deployment.stage = stage;
+                draw_deployment(output, request, stage)?;
+            }
+            Err(TryRecvError::Disconnected) => return deployment.finish(),
+            Err(TryRecvError::Empty) => {
+                let redraw = match read_event(Some(Duration::from_millis(50)))? {
+                    Some(Event::Resize(_, _)) => true,
+                    Some(Event::Key(key)) => {
+                        key.kind == KeyEventKind::Press
+                            && key.code == KeyCode::Char('l')
+                            && key.modifiers == KeyModifiers::CONTROL
+                    }
+                    _ => false,
+                };
+                if redraw {
+                    draw_deployment(output, request, deployment.stage)?;
+                }
+            }
+        }
+    }
+}
+
+fn draw_deployment(
+    output: &mut impl Write,
+    request: &DeploymentRequest,
+    stage: DeploymentStage,
+) -> io::Result<()> {
+    let environment = request.environment_name();
+    let sha = terminal_text(request.full_sha());
+    let stage = stage.label();
+    let screen = format!(
+        "Deploying to {environment}\r\n\r\nPinned commit:\r\n{sha}\r\n\r\n\
+         {stage}\r\n\r\nCtrl+L Redraw   Tagwake exits when the deployment finishes"
+    );
+    execute!(output, MoveTo(0, 0), Clear(ClearType::All), Print(screen))
 }
 
 fn draw(

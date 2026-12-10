@@ -18,7 +18,8 @@ pub fn run_deploy_command(
     )
 }
 
-fn run_with_ssh(
+/// Runs the deploy command with a caller-configured SSH client.
+pub fn run_with_ssh(
     client: Command,
     destination: &str,
     deploy_command: &str,
@@ -43,7 +44,8 @@ pub fn run_verify_command(
     verify_with_ssh(Command::new("ssh"), destination, verify_command, full_sha)
 }
 
-fn verify_with_ssh(
+/// Runs the verifier with a caller-configured SSH client.
+pub fn verify_with_ssh(
     client: Command,
     destination: &str,
     verify_command: &str,

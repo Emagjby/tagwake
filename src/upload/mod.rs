@@ -27,7 +27,8 @@ pub fn upload_archive(archive: &Path, destination: &str, directory: &str) -> io:
     upload_with_ssh(Command::new("ssh"), archive, destination, directory)
 }
 
-fn upload_with_ssh(
+/// Uploads the archive with a caller-configured SSH client.
+pub fn upload_with_ssh(
     client: Command,
     archive: &Path,
     destination: &str,

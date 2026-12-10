@@ -6,6 +6,8 @@ mod git;
 mod ssh;
 mod upload;
 
-pub use deploy::{run_deploy_command, run_verify_command};
+pub use deploy::{
+    run_deploy_command, run_verify_command, run_with_ssh as deploy_with_ssh, verify_with_ssh,
+};
 pub use git::{resolve_commit, with_commit_archive, CommitSelection};
-pub use upload::upload_archive;
+pub use upload::{upload_archive, upload_with_ssh};
