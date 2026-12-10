@@ -1,4 +1,5 @@
 mod tui;
+mod upload;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
@@ -22,13 +23,20 @@ fn run() -> io::Result<()> {
     if io::stdin().is_terminal() && stdout.is_terminal() {
         let request = tui::run(&startup, &mut stdout.lock())?;
         if let Some(request) = request {
-            with_commit_archive(&startup.worktree_root, request.full_sha(), |_| {
-                writeln!(
-                    stdout.lock(),
-                    "Archive prepared for {}. Upload is unavailable.",
-                    request.environment_name()
-                )
-            })?;
+            let remote_archive =
+                with_commit_archive(&startup.worktree_root, request.full_sha(), |archive| {
+                    upload::upload_archive(
+                        archive,
+                        request.ssh_destination(),
+                        request.remote_directory(),
+                    )
+                })?;
+            writeln!(
+                stdout.lock(),
+                "Uploaded archive for {} to {}",
+                request.environment_name(),
+                tui::terminal_text(&remote_archive),
+            )?;
         }
         Ok(())
     } else {

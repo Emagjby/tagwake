@@ -58,6 +58,14 @@ impl DeploymentRequest {
         self.environment.name()
     }
 
+    pub(super) fn ssh_destination(&self) -> &str {
+        &self.ssh_destination
+    }
+
+    pub(super) fn remote_directory(&self) -> &str {
+        &self.remote_directory
+    }
+
     pub(super) fn full_sha(&self) -> &str {
         &self.full_sha
     }
@@ -283,7 +291,7 @@ fn revision_preview(revision: &Revision) -> (String, &'static str) {
     }
 }
 
-fn terminal_text(text: &str) -> String {
+pub(super) fn terminal_text(text: &str) -> String {
     let mut display = String::new();
     for character in text.chars() {
         if character.is_control() {
