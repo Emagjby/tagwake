@@ -5,7 +5,9 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use tagwake::startup::startup;
-use tagwake::{deploy_with_ssh, upload_with_ssh, verify_with_ssh, with_commit_archive};
+use tagwake::{
+    deploy_with_ssh, preflight_release, upload_with_ssh, verify_with_ssh, with_commit_archive,
+};
 
 use tui::{DeploymentRequest, DeploymentStage};
 
@@ -37,6 +39,9 @@ fn deploy(
     request: &DeploymentRequest,
     report: &dyn Fn(DeploymentStage),
 ) -> io::Result<()> {
+    preflight_release(worktree_root, request.release_plan())?;
+
+    report(DeploymentStage::Archive);
     let remote_archive = with_commit_archive(worktree_root, request.full_sha(), |archive| {
         report(DeploymentStage::Upload);
         upload_with_ssh(

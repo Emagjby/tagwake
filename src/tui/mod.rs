@@ -17,7 +17,7 @@ use crossterm::style::Print;
 use crossterm::terminal::{size, Clear, ClearType};
 use tagwake::config::{Config, DeploymentConfig};
 use tagwake::startup::Startup;
-use tagwake::{resolve_commit, CommitSelection};
+use tagwake::{resolve_commit, CommitSelection, ReleasePlan};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
@@ -49,7 +49,7 @@ pub(super) struct DeploymentRequest {
     deploy_command: String,
     verify_command: String,
     full_sha: String,
-    release_tag: Option<String>,
+    release_plan: ReleasePlan,
 }
 
 impl DeploymentRequest {
@@ -57,7 +57,7 @@ impl DeploymentRequest {
         environment: Environment,
         config: &Config,
         commit: &CommitSelection,
-        release_tag: Option<String>,
+        release_plan: ReleasePlan,
     ) -> Self {
         let target = environment.config(config);
         Self {
@@ -67,7 +67,7 @@ impl DeploymentRequest {
             deploy_command: target.deploy_command.clone(),
             verify_command: target.verify_command.clone(),
             full_sha: commit.full_sha.clone(),
-            release_tag,
+            release_plan,
         }
     }
 
@@ -94,6 +94,10 @@ impl DeploymentRequest {
     pub(super) fn full_sha(&self) -> &str {
         &self.full_sha
     }
+
+    pub(super) fn release_plan(&self) -> &ReleasePlan {
+        &self.release_plan
+    }
 }
 
 struct Review {
@@ -106,10 +110,10 @@ impl Review {
         environment: Environment,
         config: &Config,
         commit: &CommitSelection,
-        release_tag: Option<String>,
+        release_plan: ReleasePlan,
     ) -> Self {
         Self {
-            request: DeploymentRequest::new(environment, config, commit, release_tag),
+            request: DeploymentRequest::new(environment, config, commit, release_plan),
             confirming_production: false,
         }
     }
@@ -124,10 +128,19 @@ impl Review {
         let destination = terminal_text(&self.request.ssh_destination);
         let directory = terminal_text(&self.request.remote_directory);
         let full_sha = terminal_text(&self.request.full_sha);
-        let tag = self.request.release_tag.as_deref().unwrap_or("Untagged");
+        let release = match self.request.release_plan() {
+            ReleasePlan::Untagged => "Release tag: None (untagged)".to_owned(),
+            ReleasePlan::Local { tag } => {
+                format!("Release tag: {tag}\r\nPublishing: Local only")
+            }
+            ReleasePlan::Publish { tag, remote } => {
+                let remote = terminal_text(remote);
+                format!("Release tag: {tag}\r\nPublishing: Git remote {remote}")
+            }
+        };
         format!(
             "{heading}\r\n\r\nEnvironment: {environment}\r\nSSH destination: {destination}\r\n\
-             Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\nRelease tag: {tag}\r\n\r\n\
+             Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\n{release}\r\n\r\n\
              {action}   Backspace Back   c/Esc Cancel"
         )
     }
@@ -155,6 +168,7 @@ impl Revision {
 
 #[derive(Clone, Copy)]
 pub(super) enum DeploymentStage {
+    Preflight,
     Archive,
     Upload,
     Deploy,
@@ -164,6 +178,7 @@ pub(super) enum DeploymentStage {
 impl DeploymentStage {
     fn name(self) -> &'static str {
         match self {
+            Self::Preflight => "Preflight",
             Self::Archive => "Archive",
             Self::Upload => "Upload",
             Self::Deploy => "Deploy",
@@ -173,6 +188,7 @@ impl DeploymentStage {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Preflight => "Checking release plan",
             Self::Archive => "Creating archive",
             Self::Upload => "Uploading archive",
             Self::Deploy => "Running deploy command",
@@ -204,7 +220,7 @@ impl<'scope> Deployment<'scope> {
         Ok(Self {
             updates,
             worker,
-            stage: DeploymentStage::Archive,
+            stage: DeploymentStage::Preflight,
         })
     }
 
@@ -319,11 +335,11 @@ fn interact<'scope>(
                 Revision::Preview {
                     pin: Ok(commit), ..
                 },
-            ) => match choice.handle_key(key) {
+            ) => match choice.handle_key(key, &startup.config.tag_publishing.remote) {
                 release::Action::Stay => {}
                 release::Action::Back => release = None,
-                release::Action::Review(tag) => {
-                    review = Some(Review::new(active, &startup.config, commit, Some(tag)));
+                release::Action::Review(plan) => {
+                    review = Some(Review::new(active, &startup.config, commit, plan));
                 }
             },
             (None, _, Revision::Editing(input)) => match key.code {
@@ -345,7 +361,12 @@ fn interact<'scope>(
                     let Ok(commit) = pin else {
                         continue;
                     };
-                    review = Some(Review::new(active, &startup.config, commit, None));
+                    review = Some(Review::new(
+                        active,
+                        &startup.config,
+                        commit,
+                        ReleasePlan::Untagged,
+                    ));
                 }
                 KeyCode::Char('t') if action_key => {
                     let Ok(commit) = pin else {
@@ -437,7 +458,7 @@ fn draw(
 ) -> io::Result<()> {
     let screen = match (review, release) {
         (Some(review), _) => review.render(),
-        (None, Some(release)) => release.render(),
+        (None, Some(release)) => release.render(&config.tag_publishing.remote),
         (None, None) => {
             let selector = match active {
                 Environment::Staging => "[Staging]   Production",

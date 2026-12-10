@@ -2,13 +2,14 @@ use std::io;
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-use tagwake::{latest_version_tag, ReleaseVersion};
+use tagwake::{latest_version_tag, ReleasePlan, ReleaseVersion};
 
 use super::{input_character, terminal_text};
 
 pub(super) struct Release {
     baseline: io::Result<Option<Baseline>>,
     entry: Option<Entry>,
+    selected_tag: Option<String>,
 }
 
 struct Baseline {
@@ -25,7 +26,7 @@ struct Entry {
 pub(super) enum Action {
     Stay,
     Back,
-    Review(String),
+    Review(ReleasePlan),
 }
 
 impl Release {
@@ -39,11 +40,34 @@ impl Release {
             })
         });
         let entry = matches!(baseline, Ok(None)).then(Entry::default);
-        Self { baseline, entry }
+        Self {
+            baseline,
+            entry,
+            selected_tag: None,
+        }
     }
 
-    pub(super) fn handle_key(&mut self, key: KeyEvent) -> Action {
+    pub(super) fn handle_key(&mut self, key: KeyEvent, remote: &str) -> Action {
         let action_key = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        if let Some(tag) = &self.selected_tag {
+            if action_key {
+                match key.code {
+                    KeyCode::Char('l') => {
+                        return Action::Review(ReleasePlan::Local { tag: tag.clone() });
+                    }
+                    KeyCode::Char('p') => {
+                        return Action::Review(ReleasePlan::Publish {
+                            tag: tag.clone(),
+                            remote: remote.to_owned(),
+                        });
+                    }
+                    KeyCode::Backspace => self.selected_tag = None,
+                    _ => {}
+                }
+            }
+            return Action::Stay;
+        }
+
         if let Some(entry) = &mut self.entry {
             match key.code {
                 KeyCode::Left if action_key => {
@@ -54,9 +78,10 @@ impl Release {
                 }
                 KeyCode::Enter if action_key => {
                     if let Some(version) = ReleaseVersion::parse(&entry.input) {
-                        return Action::Review(version.tag());
+                        self.selected_tag = Some(version.tag());
+                    } else {
+                        entry.invalid = true;
                     }
-                    entry.invalid = true;
                 }
                 KeyCode::Backspace => {
                     entry.input.pop();
@@ -76,7 +101,7 @@ impl Release {
                 KeyCode::Char(choice @ ('1' | '2' | '3')) => {
                     if let Ok(Some(baseline)) = &self.baseline {
                         let index = usize::from(choice as u8 - b'1');
-                        return Action::Review(baseline.bumps[index].clone());
+                        self.selected_tag = Some(baseline.bumps[index].clone());
                     }
                 }
                 _ => {}
@@ -85,7 +110,15 @@ impl Release {
         Action::Stay
     }
 
-    pub(super) fn render(&self) -> String {
+    pub(super) fn render(&self, remote: &str) -> String {
+        if let Some(tag) = &self.selected_tag {
+            let remote = terminal_text(remote);
+            return format!(
+                "Tag publishing\r\n\r\nRelease tag: {tag}\r\n\r\n\
+                 l Keep local\r\np Publish to {remote}\r\n\r\nBackspace Back   Esc Cancel"
+            );
+        }
+
         let baseline = match &self.baseline {
             Ok(baseline) => baseline,
             Err(error) => {
@@ -117,7 +150,9 @@ impl Release {
                 } else {
                     "Enter MAJOR.MINOR.PATCH (optional leading v)".to_owned()
                 };
-                format!("Version: {input}▏\r\n{feedback}\r\n\r\nEnter Review   ← Back   Esc Cancel")
+                format!(
+                    "Version: {input}▏\r\n{feedback}\r\n\r\nEnter Continue   ← Back   Esc Cancel"
+                )
             }
             (None, Some(baseline)) => {
                 let [major, minor, patch] = &baseline.bumps;

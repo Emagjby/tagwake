@@ -1,8 +1,12 @@
+mod release;
+
 use std::io;
 use std::process::{Command, Stdio};
 
 use crate::command::capture;
 use crate::ssh::{remote_command, shell_quote};
+
+pub use release::{preflight_release, ReleasePlan};
 
 pub fn run_deploy_command(
     destination: &str,

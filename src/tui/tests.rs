@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use tagwake::config::TagPublishingConfig;
+use tagwake::preflight_release;
 
 use super::*;
 
@@ -12,8 +13,8 @@ fn staging_deploy_sends_the_reviewed_snapshot() {
 
     result.unwrap();
     assert_requested(&requests, &screen, Environment::Staging);
-    assert_eq!(requests[0].release_tag, None);
-    assert!(screen.contains("Release tag: Untagged"));
+    assert_eq!(requests[0].release_plan(), &ReleasePlan::Untagged);
+    assert!(screen.contains("Release tag: None (untagged)"));
 }
 
 #[test]
@@ -150,7 +151,10 @@ fn slow_deployment_redraws_and_consumes_input_without_starting_again() {
 
     let screen = String::from_utf8(output).unwrap();
     assert_requested(&requests, &screen, Environment::Staging);
-    assert_eq!(screen.matches(DeploymentStage::Archive.label()).count(), 3);
+    assert_eq!(
+        screen.matches(DeploymentStage::Preflight.label()).count(),
+        3
+    );
     let upload = screen.find(DeploymentStage::Upload.label()).unwrap();
     let deploy = screen.find(DeploymentStage::Deploy.label()).unwrap();
     let verify = screen.find(DeploymentStage::Verify.label()).unwrap();
@@ -251,10 +255,13 @@ fn tagged_release_uses_the_pinned_baseline_and_offers_three_bumps() {
         let keys = [
             character('t'),
             character(choice),
+            character('l'),
             character('d'),
             character('q'),
         ];
-        let (status, requests, screen) = drive_from(&startup, revision, &keys, |_, _| Ok(()));
+        let (status, requests, screen) = drive_from(&startup, revision, &keys, |request, _| {
+            preflight_release(repo.path(), request.release_plan())
+        });
 
         status.unwrap();
         assert!(screen.contains("Reachable baseline: v9.19.99"));
@@ -264,8 +271,15 @@ fn tagged_release_uses_the_pinned_baseline_and_offers_three_bumps() {
             panic!("expected exactly one request");
         };
         assert_eq!(request.full_sha(), pinned.full_sha);
-        assert_eq!(request.release_tag.as_deref(), Some(expected));
-        assert!(screen.contains(&format!("Release tag: {expected}")));
+        assert_eq!(
+            request.release_plan(),
+            &ReleasePlan::Local {
+                tag: expected.into(),
+            },
+        );
+        assert!(screen.contains(&format!(
+            "Release tag: {expected}\r\nPublishing: Local only"
+        )));
     }
 }
 
@@ -280,6 +294,7 @@ fn explicit_release_without_a_baseline_requires_correction_before_review() {
         key(KeyCode::Backspace),
         character('4'),
         key(KeyCode::Enter),
+        character('l'),
         character('d'),
         character('q'),
     ]);
@@ -300,7 +315,12 @@ fn explicit_release_without_a_baseline_requires_correction_before_review() {
     let [request] = requests.as_slice() else {
         panic!("expected exactly one request");
     };
-    assert_eq!(request.release_tag.as_deref(), Some("v2.3.4"));
+    assert_eq!(
+        request.release_plan(),
+        &ReleasePlan::Local {
+            tag: "v2.3.4".into(),
+        },
+    );
 }
 
 #[test]
@@ -311,10 +331,13 @@ fn explicit_release_accepts_a_v_prefix_and_restores_entry_when_returning_from_re
     keys.extend("v2.3.4".chars().map(character));
     keys.extend([
         key(KeyCode::Enter),
+        character('l'),
+        key(KeyCode::Backspace),
         key(KeyCode::Backspace),
         key(KeyCode::Backspace),
         character('5'),
         key(KeyCode::Enter),
+        character('l'),
         character('d'),
         character('q'),
     ]);
@@ -327,7 +350,91 @@ fn explicit_release_accepts_a_v_prefix_and_restores_entry_when_returning_from_re
     let [request] = requests.as_slice() else {
         panic!("expected exactly one request");
     };
-    assert_eq!(request.release_tag.as_deref(), Some("v2.3.5"));
+    assert_eq!(
+        request.release_plan(),
+        &ReleasePlan::Local {
+            tag: "v2.3.5".into(),
+        },
+    );
+}
+
+#[test]
+fn production_passes_the_last_reviewed_tag_and_remote_to_preflight() {
+    let (repo, mut startup) = release_repo();
+    startup.config.tag_publishing.remote = "release-mirror".into();
+    git(repo.path(), &["tag", "v1.2.3"]);
+    git(
+        repo.path(),
+        &[
+            "remote",
+            "add",
+            "release-mirror",
+            "https://example.invalid/release.git",
+        ],
+    );
+    let revision = Revision::resolve(repo.path(), String::new());
+    let keys = [
+        key(KeyCode::Right),
+        character('t'),
+        character('3'),
+        character('l'),
+        key(KeyCode::Backspace),
+        character('p'),
+        character('d'),
+        character('y'),
+        character('q'),
+    ];
+    let (status, requests, screen) = drive_from(&startup, revision, &keys, |request, _| {
+        preflight_release(repo.path(), request.release_plan())
+    });
+
+    assert_eq!(status.unwrap(), ExitCode::SUCCESS);
+    assert!(screen.contains("l Keep local\r\np Publish to release-mirror"));
+    assert!(screen.contains("Release tag: v1.2.4\r\nPublishing: Local only"));
+    assert_eq!(
+        screen
+            .matches("Release tag: v1.2.4\r\nPublishing: Git remote release-mirror")
+            .count(),
+        2,
+    );
+    assert!(screen.contains("Confirm production deployment"));
+    let [request] = requests.as_slice() else {
+        panic!("expected exactly one request");
+    };
+    assert!(request.environment == Environment::Production);
+    assert_eq!(
+        request.release_plan(),
+        &ReleasePlan::Publish {
+            tag: "v1.2.4".into(),
+            remote: "release-mirror".into(),
+        },
+    );
+}
+
+#[test]
+fn deployment_stops_in_preflight_when_the_reviewed_remote_is_missing() {
+    let (repo, mut startup) = release_repo();
+    startup.config.tag_publishing.remote = "tagwake-missing-release".into();
+    git(repo.path(), &["tag", "v1.0.0"]);
+    let revision = Revision::resolve(repo.path(), String::new());
+    let keys = [
+        character('t'),
+        character('3'),
+        character('p'),
+        character('d'),
+        character('q'),
+    ];
+    let (status, _, screen) = drive_from(&startup, revision, &keys, |request, report| {
+        crate::deploy(repo.path(), request, report)
+    });
+
+    assert_eq!(status.unwrap(), ExitCode::FAILURE);
+    assert!(
+        screen.contains("Release tag: v1.0.1\r\nPublishing: Git remote tagwake-missing-release")
+    );
+    assert!(screen.contains("Stage: Preflight"));
+    assert!(screen.contains("Resolve Git publishing remote \"tagwake-missing-release\" for v1.0.1"));
+    assert!(!screen.contains(DeploymentStage::Archive.label()));
 }
 
 fn release_repo() -> (tempfile::TempDir, Startup) {
