@@ -57,3 +57,41 @@ exec sh -c "$4"
     client.args(["-c", &script, "ssh"]);
     client
 }
+
+#[test]
+fn verification_requires_a_matching_served_sha() {
+    let fixture = tempfile::tempdir().unwrap();
+    let script = fixture.path().join("verify.sh");
+    let served_sha = fixture.path().join("served-sha");
+    fs::write(
+        &script,
+        r#"
+[ "$#" -eq 1 ] || exit 64
+[ -r served-sha ] || exit 69
+read -r served < served-sha || exit 69
+[ "$served" = "$1" ] || exit 65
+"#,
+    )
+    .unwrap();
+    let verify = || {
+        let mut client = ssh_shim();
+        client.current_dir(fixture.path());
+        verify_with_ssh(client, DESTINATION, "sh verify.sh", FULL_SHA)
+    };
+
+    fs::write(&served_sha, format!("{FULL_SHA}\n")).unwrap();
+    verify().unwrap();
+
+    fs::write(&served_sha, "ffffffffffffffffffffffffffffffffffffffff\n").unwrap();
+    let mismatch = verify().unwrap_err().to_string();
+    assert!(mismatch.contains("Verification command"), "{mismatch}");
+    assert!(mismatch.contains("65"), "{mismatch}");
+
+    fs::remove_file(served_sha).unwrap();
+    let unreachable = verify().unwrap_err().to_string();
+    assert!(
+        unreachable.contains("Verification command"),
+        "{unreachable}"
+    );
+    assert!(unreachable.contains("69"), "{unreachable}");
+}

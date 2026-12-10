@@ -30,19 +30,48 @@ fn run_with_ssh(
         shell_quote(remote_archive),
         shell_quote(full_sha),
     );
-    let status = remote_command(client, destination, &command)
+    run_remote_command(client, destination, &command, "Deploy command")
+}
+
+/// Runs the verifier with the pinned SHA as its expected value.
+/// A zero exit means the verifier confirmed that the environment serves that SHA.
+pub fn run_verify_command(
+    destination: &str,
+    verify_command: &str,
+    full_sha: &str,
+) -> io::Result<()> {
+    verify_with_ssh(Command::new("ssh"), destination, verify_command, full_sha)
+}
+
+fn verify_with_ssh(
+    client: Command,
+    destination: &str,
+    verify_command: &str,
+    full_sha: &str,
+) -> io::Result<()> {
+    let command = format!("{verify_command} {}", shell_quote(full_sha));
+    run_remote_command(client, destination, &command, "Verification command")
+}
+
+fn run_remote_command(
+    client: Command,
+    destination: &str,
+    command: &str,
+    operation: &str,
+) -> io::Result<()> {
+    let status = remote_command(client, destination, command)
         .stdin(Stdio::null())
         .status()
         .map_err(|error| {
             io::Error::new(
                 error.kind(),
-                format!("Could not run SSH to deploy to {destination:?}. {error}"),
+                format!("{operation} on {destination:?} could not start SSH. {error}"),
             )
         })?;
 
     if !status.success() {
         return Err(io::Error::other(format!(
-            "Deploy command on {destination:?} failed ({status}).",
+            "{operation} on {destination:?} failed ({status}).",
         )));
     }
 

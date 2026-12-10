@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use tagwake::startup::startup;
-use tagwake::{run_deploy_command, upload_archive, with_commit_archive};
+use tagwake::{run_deploy_command, run_verify_command, upload_archive, with_commit_archive};
 
 fn main() -> ExitCode {
     match run() {
@@ -47,6 +47,22 @@ fn run() -> io::Result<()> {
                 "Deploy command completed for {}",
                 request.environment_name(),
             )?;
+
+            let destination = tui::terminal_text(request.ssh_destination());
+            let target = format!(
+                "{} ({destination}) at {}",
+                request.environment_name(),
+                request.full_sha(),
+            );
+            run_verify_command(
+                request.ssh_destination(),
+                request.verify_command(),
+                request.full_sha(),
+            )
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("Unverified {target}\n{error}"))
+            })?;
+            writeln!(stdout.lock(), "Verified {target}")?;
         }
         Ok(())
     } else {

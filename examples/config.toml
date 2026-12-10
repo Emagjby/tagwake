@@ -1,6 +1,9 @@
 # Copy this file to .tagwake/config.toml in your worktree and replace the example values.
 # Tagwake runs deploy_command from the SSH session's initial directory and
 # appends the uploaded archive path and full commit SHA as arguments.
+# Tagwake runs verify_command from the same initial directory after deploy succeeds.
+# It appends the expected full SHA as one argument. Exit zero only when the served
+# SHA matches it. Return a nonzero exit if the SHA differs or cannot be checked.
 
 [staging]
 ssh_destination = "deploy@staging.example.com"
@@ -16,4 +19,5 @@ verify_command = "./verify.sh"
 
 [tag_publishing]
 remote = "origin"
+
 
