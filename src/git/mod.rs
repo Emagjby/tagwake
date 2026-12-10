@@ -1,10 +1,12 @@
 mod archive;
+mod version;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 pub use archive::with_commit_archive;
+pub use version::latest_version_tag;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CommitSelection {

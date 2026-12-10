@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use tagwake::{resolve_commit, CommitSelection};
+use tagwake::{latest_version_tag, resolve_commit, CommitSelection};
 
 use crate::support::{assert_success, Fixture};
 
@@ -84,6 +84,118 @@ fn rejects_invalid_revisions_and_revisions_that_select_non_commits() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn selects_version_tags_by_numeric_component_order() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    commit(&fixture, &repo, "Release");
+    let pinned = resolve_commit(&repo, None).unwrap();
+
+    for (tag, expected) in [
+        ("v9.0.0", "v9.0.0"),
+        ("v10.9.9", "v10.9.9"),
+        ("v10.10.0", "v10.10.0"),
+        ("v10.10.10", "v10.10.10"),
+        ("v10.10.9", "v10.10.10"),
+        ("v10.9.99", "v10.10.10"),
+        ("v9.99.99", "v10.10.10"),
+        ("v100000000000000000000.0.0", "v100000000000000000000.0.0"),
+    ] {
+        git(&fixture, &repo, &["tag", tag]);
+        assert_eq!(
+            latest_version_tag(&repo, &pinned.full_sha)
+                .unwrap()
+                .as_deref(),
+            Some(expected),
+        );
+    }
+}
+
+#[test]
+fn finds_annotated_tags_on_merge_parents_and_ignores_tags_beyond_the_pin() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    git(
+        &fixture,
+        &repo,
+        &["symbolic-ref", "HEAD", "refs/heads/main"],
+    );
+    commit(&fixture, &repo, "Base");
+    git(&fixture, &repo, &["checkout", "-q", "-b", "release"]);
+    commit(&fixture, &repo, "Tagged on the release branch");
+    git(&fixture, &repo, &["tag", "-a", "-m", "Release", "v2.0.0"]);
+
+    git(&fixture, &repo, &["checkout", "-q", "main"]);
+    commit(&fixture, &repo, "Tagged on main");
+    git(&fixture, &repo, &["tag", "v1.9.0"]);
+    git(&fixture, &repo, &["merge", "-q", "--no-edit", "release"]);
+    git(&fixture, &repo, &["tag", "v1.10.0"]);
+    let pinned = resolve_commit(&repo, None).unwrap();
+
+    git(&fixture, &repo, &["checkout", "-q", "release"]);
+    commit(&fixture, &repo, "Unmerged release");
+    git(&fixture, &repo, &["tag", "v99.0.0"]);
+    git(&fixture, &repo, &["checkout", "-q", "main"]);
+    commit(&fixture, &repo, "After the pinned commit");
+    git(&fixture, &repo, &["tag", "v100.0.0"]);
+
+    assert_eq!(
+        latest_version_tag(&repo, &pinned.full_sha)
+            .unwrap()
+            .as_deref(),
+        Some("v2.0.0"),
+    );
+}
+
+#[test]
+fn ignores_malformed_tags_and_tags_that_do_not_point_to_commits() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    commit(&fixture, &repo, "Release");
+    let pinned = resolve_commit(&repo, None).unwrap();
+
+    for tag in [
+        "9.0.0",
+        "V9.0.0",
+        "v09.0.0",
+        "v9.01.0",
+        "v9.0.01",
+        "v9.0",
+        "v9.0.0.1",
+        "v9.0.0-rc.1",
+        "v9.0.0+build",
+        "v9.+1.0",
+        "v９.0.0",
+        "releases/v99.0.0",
+    ] {
+        git(&fixture, &repo, &["tag", tag]);
+    }
+    git(&fixture, &repo, &["tag", "v999.0.0", "HEAD^{tree}"]);
+
+    assert_eq!(latest_version_tag(&repo, &pinned.full_sha).unwrap(), None);
+
+    git(&fixture, &repo, &["tag", "v0.0.0"]);
+    assert_eq!(
+        latest_version_tag(&repo, &pinned.full_sha)
+            .unwrap()
+            .as_deref(),
+        Some("v0.0.0"),
+    );
+}
+
+#[test]
+fn returns_no_baseline_when_only_a_newer_commit_is_tagged() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    commit(&fixture, &repo, "Untagged base");
+    let pinned = resolve_commit(&repo, None).unwrap();
+    assert_eq!(latest_version_tag(&repo, &pinned.full_sha).unwrap(), None);
+
+    commit(&fixture, &repo, "First release");
+    git(&fixture, &repo, &["tag", "v1.0.0"]);
+    assert_eq!(latest_version_tag(&repo, &pinned.full_sha).unwrap(), None);
 }
 
 fn selection(
