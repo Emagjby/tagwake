@@ -6,8 +6,8 @@ use std::process::{Command, ExitCode};
 
 use tagwake::startup::startup;
 use tagwake::{
-    create_release_tag, deploy_with_ssh, preflight_release, upload_with_ssh, verify_with_ssh,
-    with_commit_archive,
+    create_release_tag, deploy_with_ssh, preflight_release, publish_release_tag, upload_with_ssh,
+    verify_with_ssh, with_commit_archive, ReleasePlan,
 };
 
 use tui::{DeploymentRequest, DeploymentStage};
@@ -82,6 +82,10 @@ fn deploy_using_ssh(
     if let Some(tag) = request.release_plan().tag() {
         report(DeploymentStage::Tag);
         create_release_tag(worktree_root, tag, request.full_sha())?;
+    }
+    if let ReleasePlan::Publish { tag, remote } = request.release_plan() {
+        report(DeploymentStage::Publish);
+        publish_release_tag(worktree_root, tag, remote)?;
     }
     Ok(())
 }

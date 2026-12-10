@@ -174,6 +174,7 @@ pub(super) enum DeploymentStage {
     Deploy,
     Verify,
     Tag,
+    Publish,
 }
 
 impl DeploymentStage {
@@ -185,6 +186,7 @@ impl DeploymentStage {
             Self::Deploy => "Deploy",
             Self::Verify => "Verification",
             Self::Tag => "Tag creation",
+            Self::Publish => "Tag publishing",
         }
     }
 
@@ -196,6 +198,7 @@ impl DeploymentStage {
             Self::Deploy => "Running deploy command",
             Self::Verify => "Verifying deployment",
             Self::Tag => "Creating release tag",
+            Self::Publish => "Publishing release tag",
         }
     }
 }

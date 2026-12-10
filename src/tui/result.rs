@@ -26,13 +26,21 @@ pub(super) fn show(
         Err(_) if matches!(stage, DeploymentStage::Tag) => {
             ("Tag creation failed", ExitCode::FAILURE)
         }
+        Err(_) if matches!(stage, DeploymentStage::Publish) => {
+            ("Tag publishing failed", ExitCode::FAILURE)
+        }
         Err(_) => ("Deployment failed", ExitCode::FAILURE),
     };
     let heading = format!("{heading} {}", request.environment_name());
     let mut details = String::new();
     if let Err(error) = result {
-        if matches!(stage, DeploymentStage::Tag) {
+        if matches!(stage, DeploymentStage::Tag | DeploymentStage::Publish) {
             details.push_str("Deployment verified.\n");
+        }
+        if matches!(stage, DeploymentStage::Publish) {
+            if let Some(tag) = request.release_plan().tag() {
+                details.push_str(&format!("Local tag {} was created.\n", terminal_text(tag)));
+            }
         }
         details.push_str(&format!("Stage: {}\n", stage.name()));
         if let Some(failure) = error

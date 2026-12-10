@@ -85,6 +85,74 @@ pub fn create_release_tag(worktree_root: &Path, tag: &str, full_sha: &str) -> io
     Ok(())
 }
 
+/// Pushes one locally created release tag to its reviewed remote.
+pub fn publish_release_tag(worktree_root: &Path, tag: &str, remote: &str) -> io::Result<()> {
+    let tag_ref = release_tag_ref(tag)?;
+    reject_remote_group(worktree_root, remote)?;
+
+    let operation = format!("Publish release tag {tag} to Git remote {remote:?}");
+    let refspec = format!("{tag_ref}:{tag_ref}");
+    // Git applies the remote's mirror setting even when a refspec is supplied.
+    let mirror = format!("remote.{remote}.mirror=false");
+    capture(
+        Command::new("git")
+            .args([
+                "-c",
+                &mirror,
+                "push",
+                "--no-force",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--",
+                remote,
+                &refspec,
+            ])
+            .current_dir(worktree_root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null()),
+        Stdio::piped(),
+        &operation,
+    )?
+    .require_success(&operation)?;
+    Ok(())
+}
+
+fn reject_remote_group(worktree_root: &Path, remote: &str) -> io::Result<()> {
+    // Git versions that support push groups can resolve a group before a same-named remote.
+    let operation = format!("Check for a Git remote group named {remote:?}");
+    let output = capture(
+        Command::new("git")
+            .args(["config", "--null", "--get-regexp", r"^remotes\."])
+            .current_dir(worktree_root)
+            .stdin(Stdio::null()),
+        Stdio::piped(),
+        &operation,
+    )?;
+    if output.exit_code() == Some(1) && !output.has_stderr() {
+        return Ok(());
+    }
+    let output = output.require_success(&operation)?;
+    if output.stdout.truncated {
+        return Err(io::Error::other(format!(
+            "{operation}. Git config output was truncated."
+        )));
+    }
+
+    let group_key = format!("remotes.{remote}");
+    let groups = String::from_utf8_lossy(&output.stdout.bytes);
+    let is_group = groups.split_terminator('\0').any(|entry| {
+        let (key, members) = entry.split_once('\n').unwrap_or((entry, ""));
+        key == group_key && (entry == key || !members.trim().is_empty())
+    });
+    if is_group {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Git remote {remote:?} is also configured as a remote group."),
+        ));
+    }
+    Ok(())
+}
+
 fn release_tag_ref(tag: &str) -> io::Result<String> {
     if !tag.starts_with('v') || ReleaseVersion::parse(tag).is_none() {
         return Err(io::Error::new(

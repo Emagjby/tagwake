@@ -597,6 +597,21 @@ fn verified_releases_tag_the_pin_after_head_moves_and_preserve_project_state() {
         worktree,
         &["remote", "add", "releases", remote.path().to_str().unwrap()],
     );
+    git(
+        worktree,
+        &[
+            "tag",
+            "-a",
+            "-m",
+            "Unrelated tag",
+            "v0.1.0",
+            &pinned.full_sha,
+        ],
+    );
+    git(worktree, &["config", "push.followTags", "true"]);
+    git(worktree, &["config", "push.recurseSubmodules", "only"]);
+    configure_mirror_push(worktree);
+    let remote_refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
     setup_release_hooks(&mut startup, &pinned.full_sha);
     for plan in [
         ReleasePlan::Local {
@@ -623,9 +638,16 @@ fn verified_releases_tag_the_pin_after_head_moves_and_preserve_project_state() {
             git(worktree, &["rev-parse", &tag_ref]).trim_ascii_end(),
             pinned.full_sha.as_bytes(),
         );
+        match request.release_plan() {
+            ReleasePlan::Local { .. } => assert!(git(remote.path(), &remote_refs).is_empty()),
+            ReleasePlan::Publish { .. } => assert_eq!(
+                git(remote.path(), &remote_refs),
+                format!("{tag_ref} {}\n", pinned.full_sha).as_bytes(),
+            ),
+            ReleasePlan::Untagged => unreachable!(),
+        }
     }
 
-    assert!(git(remote.path(), &["tag", "--list"]).is_empty());
     assert_eq!(git(worktree, &["rev-parse", "HEAD"]), head_before);
     assert_eq!(
         git(worktree, &["symbolic-ref", "HEAD"]),
@@ -662,21 +684,32 @@ fn failed_verification_and_untagged_deployment_create_no_tag() {
     .unwrap();
     assert!(git(repo.path(), &["tag", "--list"]).is_empty());
 
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "--template="]);
+    git(
+        repo.path(),
+        &["remote", "add", "releases", remote.path().to_str().unwrap()],
+    );
     startup.config.staging.verify_command = "sh -c 'exit 47' sh".into();
     let tagged = DeploymentRequest::new(
         Environment::Staging,
         &startup.config,
         &pinned,
-        ReleasePlan::Local {
+        ReleasePlan::Publish {
             tag: "v1.2.3".into(),
+            remote: "releases".into(),
         },
     );
     let error = deploy_with_test_server(repo.path(), &tagged, &|stage| {
-        assert!(!matches!(stage, DeploymentStage::Tag));
+        assert!(!matches!(
+            stage,
+            DeploymentStage::Tag | DeploymentStage::Publish
+        ));
     })
     .unwrap_err();
     assert!(error.to_string().contains("Exit status: 47"), "{error}");
     assert!(git(repo.path(), &["tag", "--list"]).is_empty());
+    assert!(git(remote.path(), &["tag", "--list"]).is_empty());
 }
 
 #[cfg(unix)]
@@ -741,6 +774,135 @@ fn tag_creation_preserves_collisions_that_appear_after_preflight() {
         git(worktree, &["symbolic-ref", tag_ref]).trim_ascii_end(),
         missing.as_bytes(),
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_preserves_a_remote_collision_created_after_preflight() {
+    let (repo, mut startup) = release_repo();
+    let worktree = repo.path();
+    let pinned = resolve_commit(worktree, None).unwrap();
+    git(
+        worktree,
+        &["commit", "-qm", "Concurrent release", "--allow-empty"],
+    );
+    let conflicting_sha = resolve_commit(worktree, None).unwrap().full_sha;
+
+    let remote = tempfile::tempdir().unwrap();
+    let remote_url = remote.path().to_str().unwrap();
+    git(worktree, &["clone", "-q", "--bare", "--", ".", remote_url]);
+    git(worktree, &["remote", "add", "releases", remote_url]);
+    configure_mirror_push(worktree);
+    setup_release_hooks(&mut startup, &pinned.full_sha);
+
+    let tag = "v2.0.0";
+    let tag_ref = "refs/tags/v2.0.0";
+    let request = DeploymentRequest::new(
+        Environment::Staging,
+        &startup.config,
+        &pinned,
+        ReleasePlan::Publish {
+            tag: tag.into(),
+            remote: "releases".into(),
+        },
+    );
+    let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
+    let before_push = std::cell::OnceCell::new();
+    let error = deploy_with_test_server(worktree, &request, &|stage| match stage {
+        DeploymentStage::Verify => {
+            git(remote.path(), &["tag", tag, &conflicting_sha]);
+            before_push.set(git(remote.path(), &refs)).unwrap();
+        }
+        DeploymentStage::Publish => assert_eq!(
+            git(worktree, &["rev-parse", tag_ref]).trim_ascii_end(),
+            pinned.full_sha.as_bytes(),
+        ),
+        _ => {}
+    })
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("Publish release tag v2.0.0"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert_eq!(git(remote.path(), &refs), before_push.into_inner().unwrap());
+    assert_eq!(
+        git(remote.path(), &["rev-parse", tag_ref]).trim_ascii_end(),
+        conflicting_sha.as_bytes(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_waits_for_local_tag_creation_to_succeed() {
+    let (repo, mut startup) = release_repo();
+    let worktree = repo.path();
+    let pinned = resolve_commit(worktree, None).unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "--template="]);
+    git(
+        worktree,
+        &["remote", "add", "releases", remote.path().to_str().unwrap()],
+    );
+    setup_release_hooks(&mut startup, &pinned.full_sha);
+
+    let request = DeploymentRequest::new(
+        Environment::Staging,
+        &startup.config,
+        &pinned,
+        ReleasePlan::Publish {
+            tag: "v2.0.0".into(),
+            remote: "releases".into(),
+        },
+    );
+    let error = deploy_with_test_server(worktree, &request, &|stage| match stage {
+        DeploymentStage::Verify => {
+            git(worktree, &["tag", "v2.0.0", &pinned.full_sha]);
+        }
+        DeploymentStage::Publish => panic!("publishing started after a local tag collision"),
+        _ => {}
+    })
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("reference already exists"),
+        "{error}"
+    );
+    assert!(git(remote.path(), &["for-each-ref"]).is_empty());
+}
+
+#[test]
+fn publishing_rejects_a_same_named_remote_group() {
+    let (repo, _) = release_repo();
+    let worktree = repo.path();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "--template="]);
+    git(
+        worktree,
+        &["remote", "add", "releases", remote.path().to_str().unwrap()],
+    );
+    git(worktree, &["config", "remotes.releases", "other"]);
+    git(worktree, &["tag", "v2.0.0"]);
+
+    let error = tagwake::publish_release_tag(worktree, "v2.0.0", "releases").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("also configured as a remote group"),
+        "{error}"
+    );
+    assert!(git(remote.path(), &["for-each-ref"]).is_empty());
+}
+
+#[cfg(unix)]
+fn configure_mirror_push(worktree: &Path) {
+    git(worktree, &["config", "remote.releases.mirror", "true"]);
+    for refspec in ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"] {
+        git(
+            worktree,
+            &["config", "--add", "remote.releases.push", refspec],
+        );
+    }
 }
 
 #[cfg(unix)]
