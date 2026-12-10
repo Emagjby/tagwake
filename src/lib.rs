@@ -11,5 +11,7 @@ pub use command::CommandFailure;
 pub use deploy::{
     run_deploy_command, run_verify_command, run_with_ssh as deploy_with_ssh, verify_with_ssh,
 };
-pub use git::{latest_version_tag, resolve_commit, with_commit_archive, CommitSelection};
+pub use git::{
+    latest_version_tag, resolve_commit, with_commit_archive, CommitSelection, ReleaseVersion,
+};
 pub use upload::{upload_archive, upload_with_ssh};

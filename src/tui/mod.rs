@@ -1,3 +1,4 @@
+mod release;
 mod result;
 mod terminal;
 
@@ -10,7 +11,7 @@ use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::Duration;
 
 use crossterm::cursor::MoveTo;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{size, Clear, ClearType};
@@ -48,10 +49,16 @@ pub(super) struct DeploymentRequest {
     deploy_command: String,
     verify_command: String,
     full_sha: String,
+    release_tag: Option<String>,
 }
 
 impl DeploymentRequest {
-    fn new(environment: Environment, config: &Config, commit: &CommitSelection) -> Self {
+    fn new(
+        environment: Environment,
+        config: &Config,
+        commit: &CommitSelection,
+        release_tag: Option<String>,
+    ) -> Self {
         let target = environment.config(config);
         Self {
             environment,
@@ -60,6 +67,7 @@ impl DeploymentRequest {
             deploy_command: target.deploy_command.clone(),
             verify_command: target.verify_command.clone(),
             full_sha: commit.full_sha.clone(),
+            release_tag,
         }
     }
 
@@ -94,6 +102,18 @@ struct Review {
 }
 
 impl Review {
+    fn new(
+        environment: Environment,
+        config: &Config,
+        commit: &CommitSelection,
+        release_tag: Option<String>,
+    ) -> Self {
+        Self {
+            request: DeploymentRequest::new(environment, config, commit, release_tag),
+            confirming_production: false,
+        }
+    }
+
     fn render(&self) -> String {
         let (heading, action) = if self.confirming_production {
             ("Confirm production deployment", "y Confirm production")
@@ -104,9 +124,10 @@ impl Review {
         let destination = terminal_text(&self.request.ssh_destination);
         let directory = terminal_text(&self.request.remote_directory);
         let full_sha = terminal_text(&self.request.full_sha);
+        let tag = self.request.release_tag.as_deref().unwrap_or("Untagged");
         format!(
             "{heading}\r\n\r\nEnvironment: {environment}\r\nSSH destination: {destination}\r\n\
-             Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\n\r\n\
+             Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\nRelease tag: {tag}\r\n\r\n\
              {action}   Backspace Back   c/Esc Cancel"
         )
     }
@@ -230,14 +251,29 @@ fn interact<'scope>(
 ) -> io::Result<ExitCode> {
     let mut active = Environment::Staging;
     let mut review = None;
-    draw(&startup.config, active, &revision, review.as_ref(), output)?;
+    let mut release = None;
+    draw(
+        &startup.config,
+        active,
+        &revision,
+        review.as_ref(),
+        release.as_ref(),
+        output,
+    )?;
 
     loop {
         let key = match read_event(None)? {
             Some(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
             Some(Event::Resize(width, height)) => {
                 screen_size = (width, height);
-                draw(&startup.config, active, &revision, review.as_ref(), output)?;
+                draw(
+                    &startup.config,
+                    active,
+                    &revision,
+                    review.as_ref(),
+                    release.as_ref(),
+                    output,
+                )?;
                 continue;
             }
             _ => continue,
@@ -248,8 +284,8 @@ fn interact<'scope>(
         }
 
         let action_key = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
-        match (&mut review, &mut revision) {
-            (Some(current), _) => match (
+        match (&mut review, &mut release, &mut revision) {
+            (Some(current), _, _) => match (
                 key.code,
                 current.confirming_production,
                 current.request.environment,
@@ -277,32 +313,48 @@ fn interact<'scope>(
                 }
                 _ => continue,
             },
-            (None, Revision::Editing(input)) => match key.code {
+            (
+                None,
+                Some(choice),
+                Revision::Preview {
+                    pin: Ok(commit), ..
+                },
+            ) => match choice.handle_key(key) {
+                release::Action::Stay => {}
+                release::Action::Back => release = None,
+                release::Action::Review(tag) => {
+                    review = Some(Review::new(active, &startup.config, commit, Some(tag)));
+                }
+            },
+            (None, _, Revision::Editing(input)) => match key.code {
                 KeyCode::Enter => {
                     revision = Revision::resolve(&startup.worktree_root, mem::take(input));
                 }
                 KeyCode::Backspace => {
                     input.pop();
                 }
-                KeyCode::Char(character)
-                    if !character.is_control()
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
+                _ => {
+                    let Some(character) = input_character(key) else {
+                        continue;
+                    };
                     input.push(character);
                 }
-                _ => continue,
             },
-            (None, Revision::Preview { pin, .. }) => match key.code {
+            (None, _, Revision::Preview { pin, .. }) => match key.code {
                 KeyCode::Enter if key.kind == KeyEventKind::Press => {
                     let Ok(commit) = pin else {
                         continue;
                     };
-                    review = Some(Review {
-                        request: DeploymentRequest::new(active, &startup.config, commit),
-                        confirming_production: false,
-                    });
+                    review = Some(Review::new(active, &startup.config, commit, None));
+                }
+                KeyCode::Char('t') if action_key => {
+                    let Ok(commit) = pin else {
+                        continue;
+                    };
+                    release = Some(release::Release::open(
+                        &startup.worktree_root,
+                        &commit.full_sha,
+                    ));
                 }
                 KeyCode::Left if active != Environment::Staging => active = Environment::Staging,
                 KeyCode::Right if active != Environment::Production => {
@@ -313,7 +365,14 @@ fn interact<'scope>(
                 _ => continue,
             },
         }
-        draw(&startup.config, active, &revision, review.as_ref(), output)?;
+        draw(
+            &startup.config,
+            active,
+            &revision,
+            review.as_ref(),
+            release.as_ref(),
+            output,
+        )?;
     }
 }
 
@@ -373,11 +432,13 @@ fn draw(
     active: Environment,
     revision: &Revision,
     review: Option<&Review>,
+    release: Option<&release::Release>,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    let screen = match review {
-        Some(review) => review.render(),
-        None => {
+    let screen = match (review, release) {
+        (Some(review), _) => review.render(),
+        (None, Some(release)) => release.render(),
+        (None, None) => {
             let selector = match active {
                 Environment::Staging => "[Staging]   Production",
                 Environment::Production => " Staging   [Production]",
@@ -422,7 +483,7 @@ fn revision_preview(revision: &Revision) -> (String, &'static str) {
                 }
             };
             let controls = if pin.is_ok() {
-                "←/→ Select   e Edit revision   Enter Review   q Quit"
+                "←/→ Select   e Edit revision   q Quit\r\nEnter Review untagged   t Tagged release"
             } else {
                 "←/→ Select   e Edit revision   q Quit"
             };
@@ -431,6 +492,20 @@ fn revision_preview(revision: &Revision) -> (String, &'static str) {
                 controls,
             )
         }
+    }
+}
+
+fn input_character(key: KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Char(character)
+            if !character.is_control()
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(character)
+        }
+        _ => None,
     }
 }
 

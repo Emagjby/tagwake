@@ -1,6 +1,5 @@
 use std::time::Instant;
 
-use crossterm::event::KeyEvent;
 use tagwake::config::TagPublishingConfig;
 
 use super::*;
@@ -13,6 +12,8 @@ fn staging_deploy_sends_the_reviewed_snapshot() {
 
     result.unwrap();
     assert_requested(&requests, &screen, Environment::Staging);
+    assert_eq!(requests[0].release_tag, None);
+    assert!(screen.contains("Release tag: Untagged"));
 }
 
 #[test]
@@ -234,6 +235,133 @@ fn launch_error_names_the_failed_stage() {
     assert!(screen.contains("Launch error:"));
 }
 
+#[test]
+fn tagged_release_uses_the_pinned_baseline_and_offers_three_bumps() {
+    let (repo, startup) = release_repo();
+    git(repo.path(), &["tag", "-a", "-m", "Release", "v9.19.99"]);
+    let pinned = resolve_commit(repo.path(), None).unwrap();
+
+    git(
+        repo.path(),
+        &["commit", "-qm", "After pin", "--allow-empty"],
+    );
+    git(repo.path(), &["tag", "v100.0.0"]);
+    for (choice, expected) in [('1', "v10.0.0"), ('2', "v9.20.0"), ('3', "v9.19.100")] {
+        let revision = Revision::resolve(repo.path(), pinned.full_sha.clone());
+        let keys = [
+            character('t'),
+            character(choice),
+            character('d'),
+            character('q'),
+        ];
+        let (status, requests, screen) = drive_from(&startup, revision, &keys, |_, _| Ok(()));
+
+        status.unwrap();
+        assert!(screen.contains("Reachable baseline: v9.19.99"));
+        assert!(screen.contains("1 Major   v10.0.0\r\n2 Minor   v9.20.0\r\n3 Patch   v9.19.100"));
+        assert!(!screen.contains("v100.0.0"));
+        let [request] = requests.as_slice() else {
+            panic!("expected exactly one request");
+        };
+        assert_eq!(request.full_sha(), pinned.full_sha);
+        assert_eq!(request.release_tag.as_deref(), Some(expected));
+        assert!(screen.contains(&format!("Release tag: {expected}")));
+    }
+}
+
+#[test]
+fn explicit_release_without_a_baseline_requires_correction_before_review() {
+    let (repo, startup) = release_repo();
+    let mut keys = vec![character('t'), key(KeyCode::Enter)];
+    keys.extend("2.3.04".chars().map(character));
+    keys.extend([
+        key(KeyCode::Enter),
+        key(KeyCode::Backspace),
+        key(KeyCode::Backspace),
+        character('4'),
+        key(KeyCode::Enter),
+        character('d'),
+        character('q'),
+    ]);
+
+    let revision = Revision::resolve(repo.path(), String::new());
+    let (status, requests, screen) = drive_from(&startup, revision, &keys, |_, _| Ok(()));
+
+    status.unwrap();
+    assert!(screen.contains("Reachable baseline: none"));
+    assert!(!screen.contains("1 Major"));
+    assert!(screen.contains("Invalid version."));
+    let preview = screen
+        .find("Version: 2.3.4▏\r\nRelease tag: v2.3.4")
+        .unwrap();
+    let review = screen.find("Deployment review").unwrap();
+    assert!(preview < review);
+    assert_eq!(screen.matches("Deployment review").count(), 1);
+    let [request] = requests.as_slice() else {
+        panic!("expected exactly one request");
+    };
+    assert_eq!(request.release_tag.as_deref(), Some("v2.3.4"));
+}
+
+#[test]
+fn explicit_release_accepts_a_v_prefix_and_restores_entry_when_returning_from_review() {
+    let (repo, startup) = release_repo();
+    git(repo.path(), &["tag", "v1.0.0"]);
+    let mut keys = vec![character('t'), character('e')];
+    keys.extend("v2.3.4".chars().map(character));
+    keys.extend([
+        key(KeyCode::Enter),
+        key(KeyCode::Backspace),
+        key(KeyCode::Backspace),
+        character('5'),
+        key(KeyCode::Enter),
+        character('d'),
+        character('q'),
+    ]);
+    let revision = Revision::resolve(repo.path(), String::new());
+    let (status, requests, screen) = drive_from(&startup, revision, &keys, |_, _| Ok(()));
+
+    status.unwrap();
+    assert!(screen.contains("Version: v2.3.4▏\r\nRelease tag: v2.3.4"));
+    assert!(screen.contains("Version: v2.3.5▏\r\nRelease tag: v2.3.5"));
+    let [request] = requests.as_slice() else {
+        panic!("expected exactly one request");
+    };
+    assert_eq!(request.release_tag.as_deref(), Some("v2.3.5"));
+}
+
+fn release_repo() -> (tempfile::TempDir, Startup) {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q", "--template="]);
+    git(repo.path(), &["commit", "-qm", "Pinned", "--allow-empty"]);
+    let (mut startup, _) = preview();
+    startup.worktree_root = repo.path().to_owned();
+    (repo, startup)
+}
+
+fn git(path: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(path)
+        .args([
+            "-c",
+            "user.name=Tagwake Tests",
+            "-c",
+            "user.email=tagwake@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(unix)]
 fn fake_ssh() -> std::process::Command {
     let mut client = std::process::Command::new("sh");
@@ -253,13 +381,22 @@ fn drive_with(
     runner: impl FnOnce(&DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()> + Send,
 ) -> (io::Result<ExitCode>, Vec<DeploymentRequest>, String) {
     let (startup, revision) = preview();
+    drive_from(&startup, revision, keys, runner)
+}
+
+fn drive_from(
+    startup: &Startup,
+    revision: Revision,
+    keys: &[KeyEvent],
+    runner: impl FnOnce(&DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()> + Send,
+) -> (io::Result<ExitCode>, Vec<DeploymentRequest>, String) {
     let mut keys = keys.iter().copied();
     let mut requests = Vec::new();
     let mut output = Vec::new();
     let result = thread::scope(|scope| {
         let requests = &mut requests;
         interact(
-            &startup,
+            startup,
             revision,
             &mut output,
             (100, 30),
