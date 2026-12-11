@@ -6,7 +6,10 @@ use std::process::{Command, Stdio};
 use crate::command::capture;
 use crate::ssh::{remote_command, shell_quote};
 
-pub use release::{create_release_tag, preflight_release, publish_release_tag, ReleasePlan};
+pub use release::{
+    create_release_tag, preflight_release, publish_release_tag, release_tag_retry_commands,
+    ReleasePlan,
+};
 
 pub fn run_deploy_command(
     destination: &str,

@@ -19,6 +19,7 @@ fn staging_deploy_sends_the_reviewed_snapshot() {
         "Verified Staging\r\nSSH destination: {}\r\nPinned commit: {PINNED_SHA}\r\n",
         target(Environment::Staging).ssh_destination,
     )));
+    assert!(!screen.contains("No redeploy is needed."));
 }
 
 #[test]
@@ -647,6 +648,7 @@ fn verified_releases_tag_the_pin_after_head_moves_and_preserve_project_state() {
         });
         assert_eq!(status, ExitCode::SUCCESS);
         assert!(verify_started.get());
+        assert!(!screen.contains("No redeploy is needed."));
         assert_eq!(
             git(worktree, &["rev-parse", &tag_ref]).trim_ascii_end(),
             pinned.full_sha.as_bytes(),
@@ -743,6 +745,7 @@ fn failed_verification_and_untagged_deployment_create_no_tag() {
     assert!(screen.contains("Exit status: 47"));
     assert!(screen.contains("stderr:\r\nservice-unavailable"));
     assert!(!screen.contains("Verified Staging"));
+    assert!(!screen.contains("No redeploy is needed."));
     assert!(git(repo.path(), &["tag", "--list"]).is_empty());
     assert!(git(remote.path(), &["tag", "--list"]).is_empty());
 }
@@ -857,6 +860,31 @@ fn publishing_preserves_a_remote_collision_created_after_preflight() {
     assert!(screen.contains("Stage: Tag publishing"));
     assert!(screen.contains("Publish release tag v2.0.0"));
     assert!(screen.contains("already exists"));
+    assert!(screen.contains(concat!(
+        "git rev-parse --verify --end-of-options 'refs/tags/v2.0.0^{commit}'\r\n",
+        "Expected SHA: ",
+    )));
+    assert!(screen.contains(&format!("Expected SHA: {}\r\n", pinned.full_sha)));
+    assert!(screen.contains("No redeploy is needed. Leave any conflicting remote tag intact."));
+    let retry = screen
+        .split_once("retry just the tag push.\r\n")
+        .unwrap()
+        .1
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .0
+        .replace("\r\n", "\n");
+    assert!(retry.contains(concat!(
+        "git -c remote.releases.mirror=false push --no-force --no-follow-tags ",
+        "--recurse-submodules=no -- releases refs/tags/v2.0.0:refs/tags/v2.0.0",
+    )));
+    let output = std::process::Command::new("sh")
+        .args(["-c", &retry])
+        .current_dir(worktree)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
     assert_eq!(
         git(worktree, &["rev-parse", tag_ref]).trim_ascii_end(),
         pinned.full_sha.as_bytes(),
@@ -912,6 +940,7 @@ fn publishing_waits_for_local_tag_creation_to_succeed() {
         "{screen:?}"
     );
     assert!(!screen.contains("The tag still exists locally."));
+    assert!(!screen.contains("No redeploy is needed."));
     assert!(git(remote.path(), &["for-each-ref"]).is_empty());
 }
 
@@ -936,6 +965,49 @@ fn publishing_rejects_a_same_named_remote_group() {
         "{error}"
     );
     assert!(git(remote.path(), &["for-each-ref"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_commands_use_the_exact_shell_quoted_remote_and_tag() {
+    let (repo, _) = release_repo();
+    let worktree = repo.path();
+    let pinned = resolve_commit(worktree, None).unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "--template="]);
+    let remote_name = "release'candidate";
+    git(
+        worktree,
+        &[
+            "remote",
+            "add",
+            remote_name,
+            remote.path().to_str().unwrap(),
+        ],
+    );
+    git(worktree, &["tag", "v2.0.0"]);
+    git(worktree, &["tag", "v3.0.0"]);
+    let (check, retry) = tagwake::release_tag_retry_commands("v2.0.0", remote_name).unwrap();
+    let run = |command: &str| {
+        let output = std::process::Command::new("sh")
+            .args(["-c", command])
+            .current_dir(worktree)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+
+    assert_eq!(run(&check).trim_ascii_end(), pinned.full_sha.as_bytes());
+    run(&retry);
+    assert_eq!(
+        git(remote.path(), &["for-each-ref", "--format=%(refname)"]),
+        b"refs/tags/v2.0.0\n",
+    );
 }
 
 #[cfg(unix)]

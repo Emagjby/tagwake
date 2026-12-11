@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{Clear, ClearType};
-use tagwake::{CommandFailure, ReleasePlan};
+use tagwake::{release_tag_retry_commands, CommandFailure, ReleasePlan};
 
 use super::{terminal_text, DeploymentRequest, DeploymentStage};
 
@@ -32,7 +32,14 @@ pub(super) fn show(
         ExitCode::FAILURE
     };
     let heading = format!("{heading} {}", request.environment_name());
-    let mut details = tag_details(request.release_plan(), stage, succeeded).unwrap_or_default();
+    let tag_summary = tag_details(request.release_plan(), stage, succeeded).unwrap_or_default();
+    let retry = match (stage, succeeded, request.release_plan()) {
+        (DeploymentStage::Publish, false, ReleasePlan::Publish { tag, remote }) => {
+            retry_details(tag, remote, request.full_sha())
+        }
+        _ => String::new(),
+    };
+    let mut details = String::new();
     if let Err(error) = result {
         details.push_str(&format!("Stage: {}\n", stage.name()));
         if let (DeploymentStage::Verify, Some(tag)) = (stage, request.release_plan().tag()) {
@@ -65,17 +72,19 @@ pub(super) fn show(
     let mut offset = 0usize;
     loop {
         let (width, height) = screen_size;
-        let lines = wrap_lines(&details, width);
+        let mut lines = wrap_lines(&tag_summary, width, false);
+        lines.extend(wrap_lines(&retry, width, true));
+        lines.extend(wrap_lines(&details, width, false));
         let page = usize::from(height.saturating_sub(2)).max(1);
         let last = lines.len().saturating_sub(page);
         offset = offset.min(last);
-        let visible = lines
-            .iter()
-            .skip(offset)
-            .take(page)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\r\n");
+        let mut visible = String::new();
+        for (index, row) in lines.iter().skip(offset).take(page).enumerate() {
+            if index != 0 && !row.continuation {
+                visible.push_str("\r\n");
+            }
+            visible.push_str(&row.text);
+        }
         let controls = if last > 0 {
             "↑/↓ Scroll  q Quit"
         } else {
@@ -127,6 +136,24 @@ fn tag_details(plan: &ReleasePlan, stage: DeploymentStage, succeeded: bool) -> O
     Some(details)
 }
 
+fn retry_details(tag: &str, remote: &str, full_sha: &str) -> String {
+    let guidance = "No redeploy is needed. Leave any conflicting remote tag intact.";
+    let Ok((check, push)) = release_tag_retry_commands(tag, remote) else {
+        return format!(
+            "{guidance}\nUse a valid Git remote name before retrying the tag push.\n\n"
+        );
+    };
+    format!(
+        "From this repository, confirm the local tag resolves to the verified SHA.\n\
+         {check}\nExpected SHA: {}\n\n\
+         {guidance}\n\
+         Resolve any same-named remote group before retrying.\n\
+         If the SHA matches, run this in a POSIX shell to retry just the tag push.\n\
+         {push}\n\n",
+        terminal_text(full_sha),
+    )
+}
+
 fn terminal_lines(text: &str) -> String {
     text.lines()
         .map(terminal_text)
@@ -134,23 +161,37 @@ fn terminal_lines(text: &str) -> String {
         .join("\n")
 }
 
-fn wrap_lines(text: &str, width: u16) -> Vec<String> {
+struct ScreenRow {
+    text: String,
+    continuation: bool,
+}
+
+fn wrap_lines(text: &str, width: u16, soft_wrap: bool) -> Vec<ScreenRow> {
     let width = usize::from(width).max(2);
     let mut lines = Vec::new();
-    for line in text.split('\n') {
+    for line in text.split_terminator('\n') {
         let mut current = String::new();
         let mut columns = 0;
+        let mut continuation = false;
         for character in line.chars() {
             // Reserve two columns for non-ASCII characters, including wide glyphs.
             let cells = if character.is_ascii() { 1 } else { 2 };
             if columns + cells > width {
-                lines.push(mem::take(&mut current));
+                lines.push(ScreenRow {
+                    text: mem::take(&mut current),
+                    continuation,
+                });
+                // Let the terminal soft-wrap retry commands so copying preserves the shell syntax.
+                continuation = soft_wrap;
                 columns = 0;
             }
             current.push(character);
             columns += cells;
         }
-        lines.push(current);
+        lines.push(ScreenRow {
+            text: current,
+            continuation,
+        });
     }
     lines
 }

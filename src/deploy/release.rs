@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 
 use crate::command::capture;
 use crate::git::ReleaseVersion;
+use crate::ssh::shell_quote;
 
 /// The tag and publishing destination selected during deployment review.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,22 +92,8 @@ pub fn publish_release_tag(worktree_root: &Path, tag: &str, remote: &str) -> io:
     reject_remote_group(worktree_root, remote)?;
 
     let operation = format!("Publish release tag {tag} to Git remote {remote:?}");
-    let refspec = format!("{tag_ref}:{tag_ref}");
-    // Git applies the remote's mirror setting even when a refspec is supplied.
-    let mirror = format!("remote.{remote}.mirror=false");
     capture(
-        Command::new("git")
-            .args([
-                "-c",
-                &mirror,
-                "push",
-                "--no-force",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                "--",
-                remote,
-                &refspec,
-            ])
+        tag_push_command(&tag_ref, remote)
             .current_dir(worktree_root)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null()),
@@ -115,6 +102,74 @@ pub fn publish_release_tag(worktree_root: &Path, tag: &str, remote: &str) -> io:
     )?
     .require_success(&operation)?;
     Ok(())
+}
+
+fn tag_push_command(tag_ref: &str, remote: &str) -> Command {
+    // Git applies the remote's mirror setting even when a refspec is supplied.
+    let mirror = format!("remote.{remote}.mirror=false");
+    let refspec = format!("{tag_ref}:{tag_ref}");
+    let mut command = Command::new("git");
+    command.args([
+        "-c",
+        &mirror,
+        "push",
+        "--no-force",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+        "--",
+        remote,
+        &refspec,
+    ]);
+    command
+}
+
+/// Returns POSIX shell commands to inspect the local tag and retry its push.
+pub fn release_tag_retry_commands(tag: &str, remote: &str) -> io::Result<(String, String)> {
+    let tag_ref = release_tag_ref(tag)?;
+    if remote.trim().is_empty() || remote.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid publishing remote name.",
+        ));
+    }
+    let commit = shell_quote(&format!("{tag_ref}^{{commit}}"));
+    let check = format!("git rev-parse --verify --end-of-options {commit}");
+
+    let mut group_key = String::from(r"^remotes\.");
+    for character in remote.chars() {
+        if r"\.^$*+?()[]{}|".contains(character) {
+            group_key.push('\\');
+        }
+        group_key.push(character);
+    }
+    group_key.push('$');
+    let group_key = shell_quote(&group_key);
+    let command = tag_push_command(&tag_ref, remote);
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| {
+            let arg = arg
+                .to_str()
+                .expect("tag push arguments are built from UTF-8 strings");
+            if !arg.is_empty()
+                && arg
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:=".contains(&byte))
+            {
+                arg.to_owned()
+            } else {
+                shell_quote(arg)
+            }
+        })
+        .collect();
+    let push = format!(
+        "(\n  git config --get-regexp {group_key} >/dev/null && exit 1\n  test \"$?\" -eq 1\n) &&\n\
+         git remote get-url --push -- {} >/dev/null &&\n\
+         git {}",
+        shell_quote(remote),
+        args.join(" "),
+    );
+    Ok((check, push))
 }
 
 fn reject_remote_group(worktree_root: &Path, remote: &str) -> io::Result<()> {
