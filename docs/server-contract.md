@@ -33,9 +33,10 @@ nonzero.
 
 ## Staging
 
-Include this section in the local worktree's `.tagwake/config.toml`. The
-[complete config](../examples/config.toml) also includes production and the
-required `[tag_publishing]` section.
+Run `tagwake init` from inside your Git worktree to create `.tagwake/config.toml`.
+Replace the example settings with your deployment targets and server commands.
+The [starter configuration](../examples/config.toml) includes staging, production,
+and the required `[tag_publishing]` section.
 
 ```toml
 [staging]

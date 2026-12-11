@@ -11,6 +11,66 @@ use support::{assert_failure, assert_root, assert_success, Fixture};
 const EXAMPLE_CONFIG: &str = include_str!("../examples/config.toml");
 
 #[test]
+fn init_creates_a_loadable_config_at_the_worktree_root() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    let nested = nested_dir(&repo);
+
+    let output = assert_success(fixture.tagwake(&nested).arg("init").output().unwrap());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Created "), "{stdout}");
+    assert!(stdout.contains("config.toml"), "{stdout}");
+    assert!(stdout.contains("[staging] and [production]"), "{stdout}");
+    assert!(stdout.contains("[tag_publishing].remote"), "{stdout}");
+    assert!(stdout.contains("non-interactive SSH"), "{stdout}");
+    assert!(stdout.contains("Run tagwake"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(config_path(&repo)).unwrap(),
+        EXAMPLE_CONFIG
+    );
+    assert!(!config_path(&nested).exists());
+    assert_root(fixture.tagwake(&nested).output().unwrap(), &repo);
+}
+
+#[test]
+fn init_preserves_an_existing_config() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo();
+    let original = "# Existing configuration\n";
+    write_config(&repo, original);
+
+    let stderr = assert_config_failure(fixture.tagwake(&repo).arg("init").output().unwrap(), &repo);
+    assert!(stderr.contains("Configuration already exists"), "{stderr}");
+    assert_eq!(fs::read_to_string(config_path(&repo)).unwrap(), original);
+    assert_eq!(fs::read_dir(repo.join(".tagwake")).unwrap().count(), 1);
+}
+
+#[test]
+fn init_requires_a_worktree_and_takes_no_arguments() {
+    let fixture = Fixture::new();
+    let outside = fixture.path.join("outside");
+    fs::create_dir(&outside).unwrap();
+
+    let stderr = assert_failure(fixture.tagwake(&outside).arg("init").output().unwrap());
+    assert!(
+        stderr.contains("Run tagwake from inside a Git worktree"),
+        "{stderr}"
+    );
+    assert!(!outside.join(".tagwake").exists());
+
+    let repo = fixture.init_repo();
+    let stderr = assert_failure(
+        fixture
+            .tagwake(&repo)
+            .args(["init", "extra"])
+            .output()
+            .unwrap(),
+    );
+    assert!(stderr.contains("Usage: tagwake [init]"), "{stderr}");
+    assert!(!repo.join(".tagwake").exists());
+}
+
+#[test]
 fn starts_from_repository_root() {
     let fixture = Fixture::new();
     let repo = fixture.init_repo();
@@ -106,7 +166,7 @@ fn reports_missing_config_from_nested_directory() {
 
     let stderr = assert_config_failure(fixture.tagwake(&nested).output().unwrap(), &repo);
     assert!(stderr.contains("Configuration file is missing"), "{stderr}");
-    assert!(stderr.contains("examples/config.toml"), "{stderr}");
+    assert!(stderr.contains("Run tagwake init"), "{stderr}");
 }
 
 #[test]

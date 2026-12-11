@@ -1,4 +1,4 @@
-# Copy this file to .tagwake/config.toml in your worktree and replace the example values.
+# Replace the example values with the deployment settings for this worktree.
 # See docs/server-contract.md for the server commands and a local smoke test.
 
 [staging]

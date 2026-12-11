@@ -1,10 +1,11 @@
 mod tui;
 
+use std::env;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use tagwake::startup::startup;
+use tagwake::startup::{init_config, startup};
 use tagwake::{
     create_release_tag, deploy_with_ssh, preflight_release, publish_release_tag, upload_with_ssh,
     verify_with_ssh, with_commit_archive, ReleasePlan,
@@ -23,6 +24,27 @@ fn main() -> ExitCode {
 }
 
 fn run() -> io::Result<ExitCode> {
+    let mut args = env::args_os().skip(1);
+    if let Some(command) = args.next() {
+        if command != "init" || args.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: tagwake [init]",
+            ));
+        }
+        let path = init_config()?;
+        println!(
+            "Created {}.\n\n\
+             1. Edit [staging] and [production] with your SSH destinations, upload directories, and server commands.\n\
+             2. Set [tag_publishing].remote to the Git remote for publishing release tags.\n\
+             3. Set up non-interactive SSH and create the upload directories on the target hosts.\n\
+             \x20  Set up deploy and verification commands using Tagwake's docs/server-contract.md.\n\
+             4. Run tagwake from a terminal in this worktree.",
+            path.display(),
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let startup = startup()?;
     let stdout = io::stdout();
     if io::stdin().is_terminal() && stdout.is_terminal() {

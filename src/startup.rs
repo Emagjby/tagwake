@@ -11,17 +11,26 @@ pub struct Startup {
 }
 
 pub fn startup() -> io::Result<Startup> {
-    let launch_dir = env::current_dir().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("Could not determine the launch directory. {error}"),
-        )
-    })?;
-    let worktree_root = resolve_worktree_root(&launch_dir)?;
+    let worktree_root = launch_worktree()?;
     let config = config::load(&worktree_root)?;
 
     Ok(Startup {
         worktree_root,
         config,
     })
+}
+
+/// Creates the example configuration at the current Git worktree root.
+pub fn init_config() -> io::Result<PathBuf> {
+    config::initialize(&launch_worktree()?)
+}
+
+fn launch_worktree() -> io::Result<PathBuf> {
+    let launch_dir = env::current_dir().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Could not determine the launch directory. {error}"),
+        )
+    })?;
+    resolve_worktree_root(&launch_dir)
 }
