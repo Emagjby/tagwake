@@ -639,24 +639,35 @@ fn verified_releases_tag_the_pin_after_head_moves_and_preserve_project_state() {
         let tag = request.release_plan().tag().unwrap();
         let tag_ref = format!("refs/tags/{tag}");
         let verify_started = std::cell::Cell::new(false);
-        deploy_with_test_server(worktree, &request, &|stage| {
+        let (status, screen) = deploy_to_result_screen(worktree, &request, &|stage| {
             if matches!(stage, DeploymentStage::Verify) {
                 verify_started.set(true);
                 assert!(git(worktree, &["tag", "--list", tag]).is_empty());
             }
-        })
-        .unwrap();
+        });
+        assert_eq!(status, ExitCode::SUCCESS);
         assert!(verify_started.get());
         assert_eq!(
             git(worktree, &["rev-parse", &tag_ref]).trim_ascii_end(),
             pinned.full_sha.as_bytes(),
         );
         match request.release_plan() {
-            ReleasePlan::Local { .. } => assert!(git(remote.path(), &remote_refs).is_empty()),
-            ReleasePlan::Publish { .. } => assert_eq!(
-                git(remote.path(), &remote_refs),
-                format!("{tag_ref} {}\n", pinned.full_sha).as_bytes(),
-            ),
+            ReleasePlan::Local { .. } => {
+                assert!(screen.contains(
+                    "Verified Staging\r\nRelease tag: v1.2.3\r\nTag outcome: Created locally"
+                ));
+                assert!(git(remote.path(), &remote_refs).is_empty());
+            }
+            ReleasePlan::Publish { .. } => {
+                assert!(screen.contains(concat!(
+                    "Verified Staging\r\nRelease tag: v1.2.4\r\nTag outcome: Published\r\n",
+                    "Publishing remote: releases",
+                )));
+                assert_eq!(
+                    git(remote.path(), &remote_refs),
+                    format!("{tag_ref} {}\n", pinned.full_sha).as_bytes(),
+                );
+            }
             ReleasePlan::Untagged => unreachable!(),
         }
     }
@@ -832,24 +843,24 @@ fn publishing_preserves_a_remote_collision_created_after_preflight() {
     );
     let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
     let before_push = std::cell::OnceCell::new();
-    let error = deploy_with_test_server(worktree, &request, &|stage| match stage {
-        DeploymentStage::Verify => {
+    let (status, screen) = deploy_to_result_screen(worktree, &request, &|stage| {
+        if matches!(stage, DeploymentStage::Verify) {
             git(remote.path(), &["tag", tag, &conflicting_sha]);
             before_push.set(git(remote.path(), &refs)).unwrap();
         }
-        DeploymentStage::Publish => assert_eq!(
-            git(worktree, &["rev-parse", tag_ref]).trim_ascii_end(),
-            pinned.full_sha.as_bytes(),
-        ),
-        _ => {}
-    })
-    .unwrap_err();
-
-    assert!(
-        error.to_string().contains("Publish release tag v2.0.0"),
-        "{error}"
+    });
+    assert_eq!(status, ExitCode::FAILURE);
+    assert!(screen.contains(concat!(
+        "Verified Staging\r\nRelease tag: v2.0.0\r\nTag outcome: Publishing failed\r\n",
+        "Publishing remote: releases\r\nThe tag still exists locally.",
+    )));
+    assert!(screen.contains("Stage: Tag publishing"));
+    assert!(screen.contains("Publish release tag v2.0.0"));
+    assert!(screen.contains("already exists"));
+    assert_eq!(
+        git(worktree, &["rev-parse", tag_ref]).trim_ascii_end(),
+        pinned.full_sha.as_bytes(),
     );
-    assert!(error.to_string().contains("already exists"), "{error}");
     assert_eq!(git(remote.path(), &refs), before_push.into_inner().unwrap());
     assert_eq!(
         git(remote.path(), &["rev-parse", tag_ref]).trim_ascii_end(),
@@ -880,18 +891,27 @@ fn publishing_waits_for_local_tag_creation_to_succeed() {
             remote: "releases".into(),
         },
     );
-    let error = deploy_with_test_server(worktree, &request, &|stage| match stage {
+    let (status, screen) = deploy_to_result_screen(worktree, &request, &|stage| match stage {
         DeploymentStage::Verify => {
             git(worktree, &["tag", "v2.0.0", &pinned.full_sha]);
         }
         DeploymentStage::Publish => panic!("publishing started after a local tag collision"),
         _ => {}
-    })
-    .unwrap_err();
+    });
+    assert_eq!(status, ExitCode::FAILURE);
+    assert!(screen.contains(concat!(
+        "Verified Staging\r\nRelease tag: v2.0.0\r\nTag outcome: Creation failed\r\n",
+        "Publishing remote: releases",
+    )));
+    assert!(screen.contains("Stage: Tag creation"));
+    assert!(screen.contains("Create release tag v2.0.0"));
     assert!(
-        error.to_string().contains("reference already exists"),
-        "{error}"
+        screen
+            .replace("\r\n", "")
+            .contains("reference already exists"),
+        "{screen:?}"
     );
+    assert!(!screen.contains("The tag still exists locally."));
     assert!(git(remote.path(), &["for-each-ref"]).is_empty());
 }
 
@@ -950,6 +970,30 @@ fn deploy_with_test_server(
         client.current_dir(server.path());
         client
     })
+}
+
+#[cfg(unix)]
+fn deploy_to_result_screen(
+    worktree: &Path,
+    request: &DeploymentRequest,
+    report: &dyn Fn(DeploymentStage),
+) -> (ExitCode, String) {
+    let last_stage = std::cell::Cell::new(DeploymentStage::Preflight);
+    let result = deploy_with_test_server(worktree, request, &|stage| {
+        last_stage.set(stage);
+        report(stage);
+    });
+    let mut output = Vec::new();
+    let status = result::show(
+        request,
+        last_stage.get(),
+        result,
+        &mut output,
+        (100, 30),
+        |_| Ok(Some(Event::Key(character('q')))),
+    )
+    .unwrap();
+    (status, String::from_utf8(output).unwrap())
 }
 
 fn release_repo() -> (tempfile::TempDir, Startup) {

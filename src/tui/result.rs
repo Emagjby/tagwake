@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{Clear, ClearType};
-use tagwake::CommandFailure;
+use tagwake::{CommandFailure, ReleasePlan};
 
 use super::{terminal_text, DeploymentRequest, DeploymentStage};
 
@@ -20,28 +20,20 @@ pub(super) fn show(
     mut screen_size: (u16, u16),
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<ExitCode> {
-    let (heading, status) = match &result {
-        Ok(()) => ("Verified", ExitCode::SUCCESS),
-        Err(_) if matches!(stage, DeploymentStage::Verify) => ("Unverified", ExitCode::FAILURE),
-        Err(_) if matches!(stage, DeploymentStage::Tag) => {
-            ("Tag creation failed", ExitCode::FAILURE)
-        }
-        Err(_) if matches!(stage, DeploymentStage::Publish) => {
-            ("Tag publishing failed", ExitCode::FAILURE)
-        }
-        Err(_) => ("Deployment failed", ExitCode::FAILURE),
+    let succeeded = result.is_ok();
+    let heading = match (stage, succeeded) {
+        (_, true) | (DeploymentStage::Tag | DeploymentStage::Publish, false) => "Verified",
+        (DeploymentStage::Verify, false) => "Unverified",
+        _ => "Deployment failed",
+    };
+    let status = if succeeded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     };
     let heading = format!("{heading} {}", request.environment_name());
-    let mut details = String::new();
+    let mut details = tag_details(request.release_plan(), stage, succeeded).unwrap_or_default();
     if let Err(error) = result {
-        if matches!(stage, DeploymentStage::Tag | DeploymentStage::Publish) {
-            details.push_str("Deployment verified.\n");
-        }
-        if matches!(stage, DeploymentStage::Publish) {
-            if let Some(tag) = request.release_plan().tag() {
-                details.push_str(&format!("Local tag {} was created.\n", terminal_text(tag)));
-            }
-        }
         details.push_str(&format!("Stage: {}\n", stage.name()));
         if let (DeploymentStage::Verify, Some(tag)) = (stage, request.release_plan().tag()) {
             details.push_str(&format!(
@@ -113,6 +105,26 @@ pub(super) fn show(
             }
         }
     }
+}
+
+fn tag_details(plan: &ReleasePlan, stage: DeploymentStage, succeeded: bool) -> Option<String> {
+    let outcome = match (stage, succeeded) {
+        (DeploymentStage::Tag, true) => "Created locally",
+        (DeploymentStage::Tag, false) => "Creation failed",
+        (DeploymentStage::Publish, true) => "Published",
+        (DeploymentStage::Publish, false) => "Publishing failed",
+        _ => return None,
+    };
+    let tag = terminal_text(plan.tag()?);
+    let mut details = format!("Release tag: {tag}\nTag outcome: {outcome}\n");
+    if let ReleasePlan::Publish { remote, .. } = plan {
+        details.push_str(&format!("Publishing remote: {}\n", terminal_text(remote)));
+    }
+    if matches!(stage, DeploymentStage::Publish) && !succeeded {
+        details.push_str("The tag still exists locally.\n");
+    }
+    details.push('\n');
+    Some(details)
 }
 
 fn terminal_lines(text: &str) -> String {
