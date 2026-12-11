@@ -1,8 +1,8 @@
 use std::path::Path;
 
-use tagwake::{latest_version_tag, resolve_commit, CommitSelection};
+use tagwake::{CommitSelection, latest_version_tag, resolve_commit};
 
-use crate::support::{assert_success, Fixture};
+use crate::support::{Fixture, assert_success};
 
 #[test]
 fn defaults_to_head_on_a_branch() {

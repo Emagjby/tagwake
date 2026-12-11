@@ -237,9 +237,11 @@ mod tests {
             (&failure.stderr, "end stderr"),
         ] {
             assert_eq!(stream.bytes.len(), STREAM_LIMIT);
-            assert!(stream
-                .diagnostic()
-                .starts_with("[Earlier output truncated]"));
+            assert!(
+                stream
+                    .diagnostic()
+                    .starts_with("[Earlier output truncated]")
+            );
             assert!(stream.diagnostic().ends_with(ending));
         }
     }

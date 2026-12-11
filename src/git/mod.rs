@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 pub use archive::with_commit_archive;
-pub use version::{latest_version_tag, ReleaseVersion};
+pub use version::{ReleaseVersion, latest_version_tag};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CommitSelection {

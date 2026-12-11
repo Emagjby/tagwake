@@ -7,8 +7,8 @@ use std::process::{Command, ExitCode};
 
 use tagwake::startup::{init_config, startup};
 use tagwake::{
-    create_release_tag, deploy_with_ssh, preflight_release, publish_release_tag, upload_with_ssh,
-    verify_with_ssh, with_commit_archive, ReleasePlan,
+    ReleasePlan, create_release_tag, deploy_with_ssh, preflight_release, publish_release_tag,
+    upload_with_ssh, verify_with_ssh, with_commit_archive,
 };
 
 use tui::{DeploymentRequest, DeploymentStage};

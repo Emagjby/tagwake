@@ -2,9 +2,10 @@ use std::io;
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-use tagwake::{latest_version_tag, ReleasePlan, ReleaseVersion};
+use tagwake::{ReleasePlan, ReleaseVersion, latest_version_tag};
 
-use super::{input_character, terminal_text};
+use super::view::{Body, Flow, Frame, Span, Tone, hint, pad, primary, text};
+use super::{input_character, terminal_lines, terminal_text};
 
 pub(super) struct Release {
     baseline: io::Result<Option<Baseline>>,
@@ -110,59 +111,131 @@ impl Release {
         Action::Stay
     }
 
-    pub(super) fn render(&self, remote: &str) -> String {
+    pub(super) fn screen(
+        &self,
+        remote: &str,
+        badge: Span,
+        full_sha: &str,
+        width: u16,
+    ) -> (Frame, Body) {
+        let mut body = Body::new(width);
+        body.heading("Commit");
+        body.field("Pinned commit", &terminal_text(full_sha), Tone::Strong);
+
         if let Some(tag) = &self.selected_tag {
             let remote = terminal_text(remote);
-            return format!(
-                "Tag publishing\r\n\r\nRelease tag: {tag}\r\n\r\n\
-                 l Keep local\r\np Publish to {remote}\r\n\r\nBackspace Back   Esc Cancel"
+            body.heading("Release");
+            body.field("Release tag", &terminal_text(tag), Tone::Strong);
+            body.heading("Publishing");
+            body.row(vec![
+                pad(2),
+                text("l", Tone::Strong),
+                pad(2),
+                text("Keep local", Tone::Plain),
+            ]);
+            body.lead(
+                vec![
+                    pad(2),
+                    text("p", Tone::Strong),
+                    pad(2),
+                    text("Publish to ", Tone::Plain),
+                ],
+                &remote,
+                Tone::Strong,
+                5,
             );
+            body.gap();
+            body.paragraph(
+                2,
+                "The tag is created only after the deployment is verified.",
+                Tone::Muted,
+                Flow::Words,
+            );
+            let hints = vec![
+                hint("l", "Keep local"),
+                hint("p", "Publish"),
+                hint("Backspace", "Back"),
+                hint("Esc", "Cancel"),
+            ];
+            return (Frame::new("Tag publishing", Some(badge), hints), body);
         }
 
+        body.heading("Version");
         let baseline = match &self.baseline {
             Ok(baseline) => baseline,
             Err(error) => {
-                let details = error
-                    .to_string()
-                    .lines()
-                    .map(terminal_text)
-                    .collect::<Vec<_>>()
-                    .join("\r\n");
-                return format!(
-                    "Tagged release\r\n\r\n{details}\r\n\r\nBackspace Back   Esc Cancel"
-                );
+                body.note("✗", "Version tags are unavailable", Tone::Danger);
+                body.lines(&terminal_lines(&error.to_string()), Tone::Plain);
+                let hints = vec![hint("Backspace", "Back"), hint("Esc", "Cancel")];
+                return (Frame::new("Tagged release", Some(badge), hints), body);
             }
         };
 
-        let baseline_line = match baseline {
-            Some(baseline) => format!("Reachable baseline: {}", baseline.tag),
-            None => "Reachable baseline: none".to_owned(),
-        };
-        let details = match (&self.entry, baseline) {
+        match baseline {
+            Some(baseline) => {
+                body.field("Reachable baseline", &baseline.tag, Tone::Strong);
+            }
+            None => body.field("Reachable baseline", "none", Tone::Plain),
+        }
+        let hints = match (&self.entry, baseline) {
             (Some(entry), _) => {
-                let input = terminal_text(&entry.input);
-                let feedback = if entry.invalid {
-                    "Invalid version. Use MAJOR.MINOR.PATCH with an optional v.\r\n\
-                     Use digits without leading zeros."
-                        .to_owned()
+                body.field(
+                    "Version",
+                    &format!("{}▏", terminal_text(&entry.input)),
+                    Tone::Strong,
+                );
+                if entry.invalid {
+                    body.note(
+                        "✗",
+                        "Invalid version. Use MAJOR.MINOR.PATCH with an optional v.",
+                        Tone::Danger,
+                    );
+                    body.paragraph(
+                        4,
+                        "Use digits without leading zeros.",
+                        Tone::Plain,
+                        Flow::Words,
+                    );
                 } else if let Some(version) = ReleaseVersion::parse(&entry.input) {
-                    format!("Release tag: {}", version.tag())
+                    body.field("Release tag", &version.tag(), Tone::Strong);
                 } else {
-                    "Enter MAJOR.MINOR.PATCH (optional leading v)".to_owned()
-                };
-                format!(
-                    "Version: {input}▏\r\n{feedback}\r\n\r\nEnter Continue   ← Back   Esc Cancel"
-                )
+                    body.paragraph(
+                        2,
+                        "Enter MAJOR.MINOR.PATCH (optional leading v)",
+                        Tone::Muted,
+                        Flow::Words,
+                    );
+                }
+                vec![
+                    primary("Enter", "Continue"),
+                    hint("Backspace", "Delete"),
+                    hint("←", "Back"),
+                    hint("Esc", "Cancel"),
+                ]
             }
             (None, Some(baseline)) => {
-                let [major, minor, patch] = &baseline.bumps;
-                format!(
-                    "1 Major   {major}\r\n2 Minor   {minor}\r\n3 Patch   {patch}\r\n\r\n\
-                     e Enter version   Backspace Back   Esc Cancel"
-                )
+                body.gap();
+                for (key, (bump, tag)) in ["1", "2", "3"]
+                    .into_iter()
+                    .zip(["Major", "Minor", "Patch"].into_iter().zip(&baseline.bumps))
+                {
+                    body.row(vec![
+                        pad(2),
+                        text(key, Tone::Strong),
+                        pad(2),
+                        text(format!("{bump:<7}"), Tone::Plain),
+                        text(tag.as_str(), Tone::Strong),
+                    ]);
+                }
+                vec![
+                    primary("1/2/3", "Choose bump"),
+                    hint("e", "Enter version"),
+                    hint("Backspace", "Back"),
+                    hint("Esc", "Cancel"),
+                ]
             }
             (None, None) => unreachable!("a missing baseline opens explicit entry"),
         };
-        format!("Tagged release\r\n\r\n{baseline_line}\r\n\r\n{details}")
+        (Frame::new("Tagged release", Some(badge), hints), body)
     }
 }

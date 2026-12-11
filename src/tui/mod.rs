@@ -1,7 +1,9 @@
 mod release;
 mod result;
 mod terminal;
+mod view;
 
+use std::cmp::Ordering;
 use std::io::{self, Write};
 use std::mem;
 use std::path::Path;
@@ -10,14 +12,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::Duration;
 
-use crossterm::cursor::MoveTo;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::execute;
-use crossterm::style::Print;
-use crossterm::terminal::{size, Clear, ClearType};
+use crossterm::terminal::size;
 use tagwake::config::{Config, DeploymentConfig};
 use tagwake::startup::Startup;
-use tagwake::{resolve_commit, CommitSelection, ReleasePlan};
+use tagwake::{CommitSelection, ReleasePlan, resolve_commit};
+use view::{Body, Flow, Frame, Theme, Tone, chip, hint, pad, primary, text};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
@@ -37,6 +37,21 @@ impl Environment {
         match self {
             Self::Staging => &config.staging,
             Self::Production => &config.production,
+        }
+    }
+
+    fn tone(self) -> Tone {
+        match self {
+            Self::Staging => Tone::Accent,
+            Self::Production => Tone::Danger,
+        }
+    }
+
+    /// Header badge; the symbol and capitals carry the meaning without color.
+    fn badge(self) -> view::Span {
+        match self {
+            Self::Staging => chip("● STAGING", self.tone()),
+            Self::Production => chip("▲ PRODUCTION", self.tone()),
         }
     }
 }
@@ -118,31 +133,91 @@ impl Review {
         }
     }
 
-    fn render(&self) -> String {
-        let (heading, action) = if self.confirming_production {
-            ("Confirm production deployment", "y Confirm production")
+    fn screen(&self, width: u16) -> (Frame, Body) {
+        let environment = self.request.environment;
+        let mut body = Body::new(width);
+        let frame = if self.confirming_production {
+            body.lead(
+                vec![pad(2), chip("▲ PRODUCTION", Tone::Danger), pad(2)],
+                "This deploys the pinned commit to production.",
+                Tone::Strong,
+                2,
+            );
+            body.paragraph(
+                2,
+                "Check every value below, then press y to confirm.",
+                Tone::Plain,
+                Flow::Words,
+            );
+            let mut frame = Frame::new(
+                "Confirm production deployment",
+                Some(environment.badge()),
+                vec![
+                    view::danger("y", "Confirm production"),
+                    hint("Backspace", "Back"),
+                    hint("c/Esc", "Cancel"),
+                ],
+            );
+            frame.alert = true;
+            frame
         } else {
-            ("Deployment review", "d Deploy")
-        };
-        let environment = self.request.environment_name();
-        let destination = terminal_text(&self.request.ssh_destination);
-        let directory = terminal_text(&self.request.remote_directory);
-        let full_sha = terminal_text(&self.request.full_sha);
-        let release = match self.request.release_plan() {
-            ReleasePlan::Untagged => "Release tag: None (untagged)".to_owned(),
-            ReleasePlan::Local { tag } => {
-                format!("Release tag: {tag}\r\nPublishing: Local only")
+            if environment == Environment::Production {
+                body.note(
+                    "!",
+                    "Production asks for confirmation after you press d.",
+                    Tone::Warning,
+                );
             }
-            ReleasePlan::Publish { tag, remote } => {
-                let remote = terminal_text(remote);
-                format!("Release tag: {tag}\r\nPublishing: Git remote {remote}")
-            }
+            Frame::new(
+                "Deployment review",
+                Some(environment.badge()),
+                vec![
+                    primary("d", "Deploy"),
+                    hint("Backspace", "Back"),
+                    hint("c/Esc", "Cancel"),
+                ],
+            )
         };
-        format!(
-            "{heading}\r\n\r\nEnvironment: {environment}\r\nSSH destination: {destination}\r\n\
-             Remote directory: {directory}\r\nPinned commit:\r\n{full_sha}\r\n{release}\r\n\r\n\
-             {action}   Backspace Back   c/Esc Cancel"
-        )
+        request_fields(&mut body, &self.request);
+        (frame, body)
+    }
+}
+
+/// The reviewed snapshot, shown identically on review and production confirmation.
+fn request_fields(body: &mut Body, request: &DeploymentRequest) {
+    body.heading("Target");
+    body.field("Environment", request.environment_name(), Tone::Strong);
+    body.field(
+        "SSH destination",
+        &terminal_text(request.ssh_destination()),
+        Tone::Plain,
+    );
+    body.field(
+        "Remote directory",
+        &terminal_text(request.remote_directory()),
+        Tone::Plain,
+    );
+    body.heading("Commit");
+    body.field(
+        "Pinned commit",
+        &terminal_text(request.full_sha()),
+        Tone::Strong,
+    );
+    body.heading("Release");
+    match request.release_plan() {
+        ReleasePlan::Untagged => body.field("Release tag", "None (untagged)", Tone::Plain),
+        ReleasePlan::Local { tag } => {
+            body.field("Release tag", &terminal_text(tag), Tone::Strong);
+            body.field("Publishing", "Local only", Tone::Plain);
+        }
+        ReleasePlan::Publish { tag, remote } => {
+            body.field("Release tag", &terminal_text(tag), Tone::Strong);
+            body.field(
+                "Publishing",
+                &format!("Git remote {}", terminal_text(remote)),
+                Tone::Strong,
+            );
+        }
     }
 }
 
@@ -166,7 +241,8 @@ impl Revision {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Declared in execution order; the progress screen relies on it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum DeploymentStage {
     Preflight,
     Archive,
@@ -178,6 +254,24 @@ pub(super) enum DeploymentStage {
 }
 
 impl DeploymentStage {
+    /// The stages a deployment with this release plan passes through.
+    fn planned(plan: &ReleasePlan) -> Vec<Self> {
+        let mut stages = vec![
+            Self::Preflight,
+            Self::Archive,
+            Self::Upload,
+            Self::Deploy,
+            Self::Verify,
+        ];
+        if plan.tag().is_some() {
+            stages.push(Self::Tag);
+        }
+        if matches!(plan, ReleasePlan::Publish { .. }) {
+            stages.push(Self::Publish);
+        }
+        stages
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Preflight => "Preflight",
@@ -214,8 +308,8 @@ impl<'scope> Deployment<'scope> {
         scope: &'scope Scope<'scope, 'env>,
         request: DeploymentRequest,
         runner: impl FnOnce(DeploymentRequest, &dyn Fn(DeploymentStage)) -> io::Result<()>
-            + Send
-            + 'scope,
+        + Send
+        + 'scope,
     ) -> io::Result<Self> {
         let (send, updates) = mpsc::channel();
         let worker = thread::Builder::new().spawn_scoped(scope, move || {
@@ -244,12 +338,14 @@ pub(super) fn run(
 ) -> io::Result<ExitCode> {
     let mut events = terminal::Events::new()?;
     let screen_size = size()?;
+    let theme = Theme::detect();
     let result = thread::scope(|scope| {
         terminal::with_terminal(output, |output| {
             let revision = Revision::resolve(&startup.worktree_root, String::new());
             interact(
                 startup,
                 revision,
+                theme,
                 output,
                 screen_size,
                 |timeout| events.read(timeout),
@@ -266,6 +362,7 @@ pub(super) fn run(
 fn interact<'scope>(
     startup: &Startup,
     mut revision: Revision,
+    theme: Theme,
     output: &mut impl Write,
     mut screen_size: (u16, u16),
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
@@ -280,6 +377,7 @@ fn interact<'scope>(
         &revision,
         review.as_ref(),
         release.as_ref(),
+        (theme, screen_size),
         output,
     )?;
 
@@ -294,6 +392,7 @@ fn interact<'scope>(
                     &revision,
                     review.as_ref(),
                     release.as_ref(),
+                    (theme, screen_size),
                     output,
                 )?;
                 continue;
@@ -327,11 +426,20 @@ fn interact<'scope>(
                     let (stage, outcome) = monitor_deployment(
                         deployment,
                         request,
+                        theme,
                         output,
                         &mut screen_size,
                         &mut read_event,
                     )?;
-                    return result::show(request, stage, outcome, output, screen_size, read_event);
+                    return result::show(
+                        request,
+                        stage,
+                        outcome,
+                        theme,
+                        output,
+                        screen_size,
+                        read_event,
+                    );
                 }
                 _ => continue,
             },
@@ -398,6 +506,7 @@ fn interact<'scope>(
             &revision,
             review.as_ref(),
             release.as_ref(),
+            (theme, screen_size),
             output,
         )?;
     }
@@ -406,16 +515,17 @@ fn interact<'scope>(
 fn monitor_deployment(
     mut deployment: Deployment<'_>,
     request: &DeploymentRequest,
+    theme: Theme,
     output: &mut impl Write,
     screen_size: &mut (u16, u16),
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<(DeploymentStage, io::Result<()>)> {
-    draw_deployment(output, request, deployment.stage)?;
+    draw_deployment(output, theme, *screen_size, request, deployment.stage)?;
     loop {
         match deployment.updates.try_recv() {
             Ok(stage) => {
                 deployment.stage = stage;
-                draw_deployment(output, request, stage)?;
+                draw_deployment(output, theme, *screen_size, request, stage)?;
             }
             Err(TryRecvError::Disconnected) => return Ok((deployment.stage, deployment.finish())),
             Err(TryRecvError::Empty) => {
@@ -432,7 +542,7 @@ fn monitor_deployment(
                     _ => false,
                 };
                 if redraw {
-                    draw_deployment(output, request, deployment.stage)?;
+                    draw_deployment(output, theme, *screen_size, request, deployment.stage)?;
                 }
             }
         }
@@ -441,17 +551,72 @@ fn monitor_deployment(
 
 fn draw_deployment(
     output: &mut impl Write,
+    theme: Theme,
+    size: (u16, u16),
     request: &DeploymentRequest,
-    stage: DeploymentStage,
+    current: DeploymentStage,
 ) -> io::Result<()> {
-    let environment = request.environment_name();
-    let sha = terminal_text(request.full_sha());
-    let stage = stage.label();
-    let screen = format!(
-        "Deploying to {environment}\r\n\r\nPinned commit:\r\n{sha}\r\n\r\n\
-         {stage}\r\n\r\nCtrl+L Redraw   Results appear when the deployment finishes"
+    let (frame, body) = deployment_screen(request, current, size.0);
+    view::present(output, &frame.compose(theme, size, body.rows()))
+}
+
+fn deployment_screen(
+    request: &DeploymentRequest,
+    current: DeploymentStage,
+    width: u16,
+) -> (Frame, Body) {
+    let mut body = Body::new(width);
+    body.heading("Deployment");
+    body.field("Environment", request.environment_name(), Tone::Strong);
+    body.field(
+        "SSH destination",
+        &terminal_text(request.ssh_destination()),
+        Tone::Plain,
     );
-    execute!(output, MoveTo(0, 0), Clear(ClearType::All), Print(screen))
+    body.field(
+        "Pinned commit",
+        &terminal_text(request.full_sha()),
+        Tone::Strong,
+    );
+    match request.release_plan().tag() {
+        Some(tag) => body.field("Release tag", &terminal_text(tag), Tone::Strong),
+        None => body.field("Release tag", "None (untagged)", Tone::Plain),
+    }
+
+    body.heading("Progress");
+    for stage in DeploymentStage::planned(request.release_plan()) {
+        // Done, current, and pending stages differ by symbol and weight, not only color.
+        let (symbol, symbol_tone, name_tone) = match stage.cmp(&current) {
+            Ordering::Less => ("✓", Tone::Success, Tone::Plain),
+            Ordering::Equal => ("▸", Tone::Accent, Tone::Strong),
+            Ordering::Greater => ("·", Tone::Muted, Tone::Muted),
+        };
+        let lead = vec![
+            pad(2),
+            text(symbol, symbol_tone),
+            pad(1),
+            text(format!("{:<16}", stage.name()), name_tone),
+        ];
+        if stage == current {
+            body.lead(lead, &format!("{}…", stage.label()), Tone::Accent, 4);
+        } else {
+            body.row(lead);
+        }
+    }
+    body.gap();
+    body.paragraph(
+        2,
+        "Results appear when the deployment finishes.",
+        Tone::Muted,
+        Flow::Words,
+    );
+
+    let frame = Frame::new(
+        "Deploying",
+        Some(request.environment.badge()),
+        vec![hint("Ctrl+L", "Redraw")],
+    );
+    (frame, body)
 }
 
 fn draw(
@@ -460,66 +625,125 @@ fn draw(
     revision: &Revision,
     review: Option<&Review>,
     release: Option<&release::Release>,
+    (theme, size): (Theme, (u16, u16)),
     output: &mut impl Write,
 ) -> io::Result<()> {
-    let screen = match (review, release) {
-        (Some(review), _) => review.render(),
-        (None, Some(release)) => release.render(&config.tag_publishing.remote),
-        (None, None) => {
-            let selector = match active {
-                Environment::Staging => "[Staging]   Production",
-                Environment::Production => " Staging   [Production]",
-            };
-            let destination = terminal_text(&active.config(config).ssh_destination);
-            let (preview, controls) = revision_preview(revision);
-            format!(
-                "{selector}\r\n\r\nSSH destination: {destination}\r\n{preview}\r\n\r\n\
-                 Uncommitted changes are excluded.\r\n\r\n{controls}"
-            )
-        }
+    let (frame, body) = match (review, release, revision) {
+        (Some(review), _, _) => review.screen(size.0),
+        (
+            None,
+            Some(release),
+            Revision::Preview {
+                pin: Ok(commit), ..
+            },
+        ) => release.screen(
+            &config.tag_publishing.remote,
+            active.badge(),
+            &commit.full_sha,
+            size.0,
+        ),
+        _ => selection_screen(config, active, revision, size.0),
     };
-    execute!(output, MoveTo(0, 0), Clear(ClearType::All), Print(screen))
+    view::present(output, &frame.compose(theme, size, body.rows()))
 }
 
-fn revision_preview(revision: &Revision) -> (String, &'static str) {
-    match revision {
-        Revision::Editing(input) => (
-            format!("Revision: {}▏", terminal_text(input)),
-            "Enter Resolve (empty uses HEAD)   Esc Quit",
-        ),
+fn selection_screen(
+    config: &Config,
+    active: Environment,
+    revision: &Revision,
+    width: u16,
+) -> (Frame, Body) {
+    let mut body = Body::new(width);
+    body.heading("Environment");
+    // The active environment is a filled, reversed chip; the other is a hollow outline.
+    let option = |environment: Environment| {
+        if environment == active {
+            chip(format!("● {}", environment.name()), environment.tone())
+        } else {
+            text(format!(" ○ {} ", environment.name()), Tone::Muted)
+        }
+    };
+    body.inline(
+        vec![
+            vec![option(Environment::Staging)],
+            vec![option(Environment::Production)],
+        ],
+        2,
+    );
+    body.field(
+        "SSH destination",
+        &terminal_text(&active.config(config).ssh_destination),
+        Tone::Plain,
+    );
+
+    body.heading("Commit");
+    let hints = match revision {
+        Revision::Editing(input) => {
+            body.field(
+                "Revision",
+                &format!("{}▏", terminal_text(input)),
+                Tone::Strong,
+            );
+            body.paragraph(2, "Leave empty to use HEAD.", Tone::Muted, Flow::Words);
+            vec![
+                primary("Enter", "Resolve"),
+                hint("Backspace", "Delete"),
+                hint("Esc", "Quit"),
+            ]
+        }
         Revision::Preview { input, pin } => {
-            let details = match pin {
+            body.field("Revision", &terminal_text(input), Tone::Plain);
+            match pin {
                 Ok(commit) => {
-                    let branch = commit.branch.as_deref().map_or_else(String::new, |branch| {
-                        format!(" [{}]", terminal_text(branch))
-                    });
-                    format!(
-                        "Pinned commit: {} {}{branch}",
-                        terminal_text(&commit.short_sha),
-                        terminal_text(&commit.subject)
-                    )
+                    body.field(
+                        "Pinned commit",
+                        &terminal_text(&commit.full_sha),
+                        Tone::Strong,
+                    );
+                    body.field_with(
+                        "Subject",
+                        &terminal_text(&commit.subject),
+                        Tone::Plain,
+                        Flow::Words,
+                    );
+                    if let Some(branch) = &commit.branch {
+                        body.field("Branch", &terminal_text(branch), Tone::Plain);
+                    }
+                    vec![
+                        primary("Enter", "Review untagged"),
+                        hint("t", "Tagged release"),
+                        hint("←/→", "Environment"),
+                        hint("e", "Edit revision"),
+                        hint("q", "Quit"),
+                    ]
                 }
                 Err(error) => {
-                    let error = error.to_string();
-                    let details = error
-                        .lines()
-                        .map(terminal_text)
-                        .collect::<Vec<_>>()
-                        .join("\r\n");
-                    format!("No pinned commit. {details}")
+                    body.gap();
+                    body.note("✗", "No pinned commit", Tone::Danger);
+                    body.lines(&terminal_lines(&error.to_string()), Tone::Plain);
+                    vec![
+                        primary("e", "Edit revision"),
+                        hint("←/→", "Environment"),
+                        hint("q", "Quit"),
+                    ]
                 }
-            };
-            let controls = if pin.is_ok() {
-                "←/→ Select   e Edit revision   q Quit\r\nEnter Review untagged   t Tagged release"
-            } else {
-                "←/→ Select   e Edit revision   q Quit"
-            };
-            (
-                format!("Revision: {}\r\n{details}", terminal_text(input)),
-                controls,
-            )
+            }
         }
-    }
+    };
+    body.gap();
+    body.note("!", "Uncommitted changes are excluded.", Tone::Warning);
+    (
+        Frame::new("Select commit", Some(active.badge()), hints),
+        body,
+    )
+}
+
+/// Escapes control characters on each line while keeping the line structure.
+pub(super) fn terminal_lines(text: &str) -> String {
+    text.lines()
+        .map(terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn input_character(key: KeyEvent) -> Option<char> {

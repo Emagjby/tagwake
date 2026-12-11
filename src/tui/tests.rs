@@ -14,10 +14,16 @@ fn staging_deploy_sends_the_reviewed_snapshot() {
     assert_eq!(result.unwrap(), ExitCode::SUCCESS);
     assert_requested(&requests, &screen, Environment::Staging);
     assert_eq!(requests[0].release_plan(), &ReleasePlan::Untagged);
-    assert!(screen.contains("Release tag: None (untagged)"));
+    assert!(screen.contains(&field("Release tag", "None (untagged)")));
+    assert!(screen.contains("✓ VERIFIED   Staging is serving the pinned commit."));
     assert!(screen.contains(&format!(
-        "Verified Staging\r\nSSH destination: {}\r\nPinned commit: {PINNED_SHA}\r\n",
-        target(Environment::Staging).ssh_destination,
+        "{}\r\n{}\r\n{}",
+        field(
+            "SSH destination",
+            &target(Environment::Staging).ssh_destination
+        ),
+        field("Pinned commit", PINNED_SHA),
+        field("Verification", "✓ Passed"),
     )));
     assert!(!screen.contains("No redeploy is needed."));
 }
@@ -120,6 +126,7 @@ fn slow_deployment_redraws_and_consumes_input_without_starting_again() {
         interact(
             &startup,
             revision,
+            Theme::PLAIN,
             &mut output,
             (100, 30),
             |timeout| {
@@ -185,11 +192,13 @@ fn command_failure_shows_stage_status_and_both_streams() {
 
     assert_eq!(status.unwrap(), ExitCode::FAILURE);
     assert_requested(&requests, &screen, Environment::Staging);
-    assert!(screen.contains("Deployment failed Staging\r\nStage: Deploy"));
+    assert!(screen.contains("✗ DEPLOYMENT FAILED   Stopped during Deploy."));
+    assert!(screen.contains(&field("Verification", "○ Not reached")));
+    assert!(screen.contains(&field("Stage", "Deploy")));
     assert!(screen.contains("Exit status: 47"));
-    assert!(screen.contains("stderr:\r\ntry restarting the service\\u{1b}[2J"));
-    assert!(screen.contains("stdout:\r\nprogress"));
-    assert!(!screen.contains("Verified Staging"));
+    assert!(screen.contains("  stderr\r\n  try restarting the service\\u{1b}[2J"));
+    assert!(screen.contains("  stdout\r\n  progress"));
+    assert!(!screen.contains("✓ VERIFIED"));
 }
 
 #[cfg(unix)]
@@ -221,13 +230,10 @@ fn verifier_mismatch_shows_unverified_and_preserves_diagnostics() {
     assert_eq!(status.unwrap(), ExitCode::FAILURE);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].full_sha(), pinned_sha);
-    assert!(screen.contains(
-        "Unverified Staging\r\nStage: Verification\r\nNo tag was created. Planned tag: v1.2.3"
-    ));
+    assert_unverified_without_tag(&screen, "v1.2.3");
     assert!(screen.contains("Exit status: 65"));
     assert!(screen.contains("SHA mismatch: served ffffffffffffffffffffffffffffffffffffffff"));
-    assert!(screen.contains(&format!("Pinned commit: {pinned_sha}\r\n")));
-    assert!(!screen.contains("Verified Staging"));
+    assert!(screen.contains(&field("Pinned commit", &pinned_sha)));
     assert!(git(repo.path(), &["tag", "--list", "v1.2.3"]).is_empty());
 }
 
@@ -249,7 +255,7 @@ fn launch_error_names_the_failed_stage() {
     );
 
     assert_eq!(status.unwrap(), ExitCode::FAILURE);
-    assert!(screen.contains("Stage: Deploy"));
+    assert!(screen.contains(&field("Stage", "Deploy")));
     assert!(screen.contains("Launch error:"));
 }
 
@@ -278,8 +284,10 @@ fn tagged_release_uses_the_pinned_baseline_and_offers_three_bumps() {
         });
 
         status.unwrap();
-        assert!(screen.contains("Reachable baseline: v9.19.99"));
-        assert!(screen.contains("1 Major   v10.0.0\r\n2 Minor   v9.20.0\r\n3 Patch   v9.19.100"));
+        assert!(screen.contains(&field("Reachable baseline", "v9.19.99")));
+        assert!(
+            screen.contains("  1  Major  v10.0.0\r\n  2  Minor  v9.20.0\r\n  3  Patch  v9.19.100")
+        );
         assert!(!screen.contains("v100.0.0"));
         let [request] = requests.as_slice() else {
             panic!("expected exactly one request");
@@ -291,9 +299,7 @@ fn tagged_release_uses_the_pinned_baseline_and_offers_three_bumps() {
                 tag: expected.into(),
             },
         );
-        assert!(screen.contains(&format!(
-            "Release tag: {expected}\r\nPublishing: Local only"
-        )));
+        assert!(screen.contains(&release_fields(expected, "Local only")));
     }
 }
 
@@ -317,12 +323,10 @@ fn explicit_release_without_a_baseline_requires_correction_before_review() {
     let (status, requests, screen) = drive_from(&startup, revision, &keys, |_, _| Ok(()));
 
     status.unwrap();
-    assert!(screen.contains("Reachable baseline: none"));
-    assert!(!screen.contains("1 Major"));
-    assert!(screen.contains("Invalid version."));
-    let preview = screen
-        .find("Version: 2.3.4▏\r\nRelease tag: v2.3.4")
-        .unwrap();
+    assert!(screen.contains(&field("Reachable baseline", "none")));
+    assert!(!screen.contains("1  Major"));
+    assert!(screen.contains("✗ Invalid version."));
+    let preview = screen.find(&version_preview("2.3.4", "v2.3.4")).unwrap();
     let review = screen.find("Deployment review").unwrap();
     assert!(preview < review);
     assert_eq!(screen.matches("Deployment review").count(), 1);
@@ -359,8 +363,8 @@ fn explicit_release_accepts_a_v_prefix_and_restores_entry_when_returning_from_re
     let (status, requests, screen) = drive_from(&startup, revision, &keys, |_, _| Ok(()));
 
     status.unwrap();
-    assert!(screen.contains("Version: v2.3.4▏\r\nRelease tag: v2.3.4"));
-    assert!(screen.contains("Version: v2.3.5▏\r\nRelease tag: v2.3.5"));
+    assert!(screen.contains(&version_preview("v2.3.4", "v2.3.4")));
+    assert!(screen.contains(&version_preview("v2.3.5", "v2.3.5")));
     let [request] = requests.as_slice() else {
         panic!("expected exactly one request");
     };
@@ -405,11 +409,11 @@ fn production_passes_the_last_reviewed_tag_and_remote_to_preflight() {
     });
 
     assert_eq!(status.unwrap(), ExitCode::SUCCESS);
-    assert!(screen.contains("l Keep local\r\np Publish to release-mirror"));
-    assert!(screen.contains("Release tag: v1.2.4\r\nPublishing: Local only"));
+    assert!(screen.contains("  l  Keep local\r\n  p  Publish to release-mirror"));
+    assert!(screen.contains(&release_fields("v1.2.4", "Local only")));
     assert_eq!(
         screen
-            .matches("Release tag: v1.2.4\r\nPublishing: Git remote release-mirror")
+            .matches(&release_fields("v1.2.4", "Git remote release-mirror"))
             .count(),
         2,
     );
@@ -445,10 +449,11 @@ fn deployment_stops_in_preflight_when_the_reviewed_remote_is_missing() {
     });
 
     assert_eq!(status.unwrap(), ExitCode::FAILURE);
-    assert!(
-        screen.contains("Release tag: v1.0.1\r\nPublishing: Git remote tagwake-missing-release")
-    );
-    assert!(screen.contains("Stage: Preflight"));
+    assert!(screen.contains(&release_fields(
+        "v1.0.1",
+        "Git remote tagwake-missing-release"
+    )));
+    assert!(screen.contains(&field("Stage", "Preflight")));
     assert!(screen.contains(
         "Resolve Git publishing remote \"tagwake-missing-release\" for refs/tags/v1.0.1"
     ));
@@ -655,15 +660,16 @@ fn verified_releases_tag_the_pin_after_head_moves_and_preserve_project_state() {
         );
         match request.release_plan() {
             ReleasePlan::Local { .. } => {
-                assert!(screen.contains(
-                    "Verified Staging\r\nRelease tag: v1.2.3\r\nTag outcome: Created locally"
-                ));
+                assert!(screen.contains("✓ VERIFIED   Staging is serving the pinned commit."));
+                assert!(screen.contains(&tag_outcome("v1.2.3", "✓ Created locally")));
                 assert!(git(remote.path(), &remote_refs).is_empty());
             }
             ReleasePlan::Publish { .. } => {
-                assert!(screen.contains(concat!(
-                    "Verified Staging\r\nRelease tag: v1.2.4\r\nTag outcome: Published\r\n",
-                    "Publishing remote: releases",
+                assert!(screen.contains("✓ VERIFIED   Staging is serving the pinned commit."));
+                assert!(screen.contains(&format!(
+                    "{}\r\n{}",
+                    tag_outcome("v1.2.4", "✓ Published"),
+                    field("Publishing remote", "releases"),
                 )));
                 assert_eq!(
                     git(remote.path(), &remote_refs),
@@ -739,12 +745,9 @@ fn failed_verification_and_untagged_deployment_create_no_tag() {
     });
 
     assert_eq!(status.unwrap(), ExitCode::FAILURE);
-    assert!(screen.contains(
-        "Unverified Staging\r\nStage: Verification\r\nNo tag was created. Planned tag: v1.2.3"
-    ));
+    assert_unverified_without_tag(&screen, "v1.2.3");
     assert!(screen.contains("Exit status: 47"));
-    assert!(screen.contains("stderr:\r\nservice-unavailable"));
-    assert!(!screen.contains("Verified Staging"));
+    assert!(screen.contains("  stderr\r\n  service-unavailable"));
     assert!(!screen.contains("No redeploy is needed."));
     assert!(git(repo.path(), &["tag", "--list"]).is_empty());
     assert!(git(remote.path(), &["tag", "--list"]).is_empty());
@@ -853,26 +856,32 @@ fn publishing_preserves_a_remote_collision_created_after_preflight() {
         }
     });
     assert_eq!(status, ExitCode::FAILURE);
-    assert!(screen.contains(concat!(
-        "Verified Staging\r\nRelease tag: v2.0.0\r\nTag outcome: Publishing failed\r\n",
-        "Publishing remote: releases\r\nThe tag still exists locally.",
+    assert!(
+        screen.contains("✓ VERIFIED   Staging is serving the pinned commit. The tag step failed.")
+    );
+    assert!(screen.contains(&field("Verification", "✓ Passed")));
+    assert!(screen.contains(&format!(
+        "{}\r\n{}\r\n  ! The tag still exists locally.",
+        tag_outcome("v2.0.0", "✗ Publishing failed"),
+        field("Publishing remote", "releases"),
     )));
-    assert!(screen.contains("Stage: Tag publishing"));
+    assert!(screen.contains(&field("Stage", "Tag publishing")));
     assert!(screen.contains("Publish release tag v2.0.0"));
     assert!(screen.contains("already exists"));
-    assert!(screen.contains(concat!(
-        "git rev-parse --verify --end-of-options 'refs/tags/v2.0.0^{commit}'\r\n",
-        "Expected SHA: ",
+    assert!(screen.contains(&format!(
+        "  git rev-parse --verify --end-of-options 'refs/tags/v2.0.0^{{commit}}'\r\n{}",
+        field("Expected SHA", &pinned.full_sha),
     )));
-    assert!(screen.contains(&format!("Expected SHA: {}\r\n", pinned.full_sha)));
     assert!(screen.contains("No redeploy is needed. Leave any conflicting remote tag intact."));
+    // The command block is soft-wrapped, so each of its lines runs unbroken to a line
+    // break. Take it from the frame that shows the whole block.
     let retry = screen
-        .split_once("retry just the tag push.\r\n")
+        .split("\x1b[2J")
+        .find_map(|frame| {
+            let block = frame.split_once("retry just the tag push.\r\n")?.1;
+            Some(block.split_once("\r\n\r\n  DIAGNOSTICS")?.0)
+        })
         .unwrap()
-        .1
-        .split_once("\r\n\r\n")
-        .unwrap()
-        .0
         .replace("\r\n", "\n");
     assert!(retry.contains(concat!(
         "git -c remote.releases.mirror=false push --no-force --no-follow-tags ",
@@ -927,11 +936,12 @@ fn publishing_waits_for_local_tag_creation_to_succeed() {
         _ => {}
     });
     assert_eq!(status, ExitCode::FAILURE);
-    assert!(screen.contains(concat!(
-        "Verified Staging\r\nRelease tag: v2.0.0\r\nTag outcome: Creation failed\r\n",
-        "Publishing remote: releases",
+    assert!(screen.contains(&format!(
+        "{}\r\n{}",
+        tag_outcome("v2.0.0", "✗ Creation failed"),
+        field("Publishing remote", "releases"),
     )));
-    assert!(screen.contains("Stage: Tag creation"));
+    assert!(screen.contains(&field("Stage", "Tag creation")));
     assert!(screen.contains("Create release tag v2.0.0"));
     assert!(
         screen
@@ -940,6 +950,7 @@ fn publishing_waits_for_local_tag_creation_to_succeed() {
         "{screen:?}"
     );
     assert!(!screen.contains("The tag still exists locally."));
+    assert!(!screen.contains("RETRY TAG PUSH"));
     assert!(!screen.contains("No redeploy is needed."));
     assert!(git(remote.path(), &["for-each-ref"]).is_empty());
 }
@@ -1056,13 +1067,16 @@ fn deploy_to_result_screen(
         report(stage);
     });
     let mut output = Vec::new();
+    // Scroll through the whole result one row at a time, then quit.
+    let mut keys = std::iter::repeat_n(key(KeyCode::Down), 40).chain([character('q')]);
     let status = result::show(
         request,
         last_stage.get(),
         result,
+        Theme::PLAIN,
         &mut output,
         (100, 30),
-        |_| Ok(Some(Event::Key(character('q')))),
+        |_| Ok(keys.next().map(Event::Key)),
     )
     .unwrap();
     (status, String::from_utf8(output).unwrap())
@@ -1137,6 +1151,7 @@ fn drive_from(
         interact(
             startup,
             revision,
+            Theme::PLAIN,
             &mut output,
             (100, 30),
             |timeout| {
@@ -1214,13 +1229,54 @@ fn target(environment: Environment) -> DeploymentConfig {
     }
 }
 
+/// One labeled row as the wide (100-column) layout draws it.
+fn field(label: &str, value: &str) -> String {
+    format!("  {label:<20}{value}")
+}
+
+fn release_fields(tag: &str, publishing: &str) -> String {
+    format!(
+        "{}\r\n{}",
+        field("Release tag", tag),
+        field("Publishing", publishing)
+    )
+}
+
+fn tag_outcome(tag: &str, outcome: &str) -> String {
+    format!(
+        "{}\r\n{}",
+        field("Release tag", tag),
+        field("Tag outcome", outcome)
+    )
+}
+
+fn version_preview(input: &str, tag: &str) -> String {
+    format!(
+        "{}\r\n{}",
+        field("Version", &format!("{input}▏")),
+        field("Release tag", tag)
+    )
+}
+
+fn assert_unverified_without_tag(screen: &str, planned_tag: &str) {
+    assert!(
+        screen
+            .contains("! UNVERIFIED   Verification did not confirm the pinned commit on Staging.")
+    );
+    assert!(screen.contains(&field("Verification", "✗ Failed")));
+    assert!(screen.contains(&tag_outcome(planned_tag, "○ Not created")));
+    assert!(screen.contains(&field("Stage", "Verification")));
+    assert!(!screen.contains("✓ VERIFIED"));
+}
+
 fn reviewed_fields(environment: Environment) -> String {
     let target = target(environment);
     format!(
-        "Environment: {}\r\nSSH destination: {}\r\nRemote directory: {}\r\nPinned commit:\r\n{PINNED_SHA}\r\n",
-        environment.name(),
-        target.ssh_destination,
-        target.remote_directory,
+        "{}\r\n{}\r\n{}\r\n\r\n  COMMIT\r\n{}\r\n",
+        field("Environment", environment.name()),
+        field("SSH destination", target.ssh_destination.as_str()),
+        field("Remote directory", target.remote_directory.as_str()),
+        field("Pinned commit", PINNED_SHA),
     )
 }
 
@@ -1236,4 +1292,315 @@ fn assert_requested(requests: &[DeploymentRequest], screen: &str, environment: E
     assert_eq!(request.deploy_command(), target.deploy_command);
     assert_eq!(request.verify_command(), target.verify_command);
     assert_eq!(request.full_sha, PINNED_SHA);
+}
+
+/// One of every screen, with the pinned SHA it must show in full.
+fn screens((width, height): (u16, u16)) -> Vec<(&'static str, Frame, Vec<view::Row>, String)> {
+    let (mut startup, preview_revision) = preview();
+    startup.config.production.remote_directory =
+        "/srv/releases/customer-portal/current/blue-green/slot-b".into();
+    let commit = match &preview_revision {
+        Revision::Preview {
+            pin: Ok(commit), ..
+        } => commit,
+        _ => unreachable!(),
+    };
+    let sha = PINNED_SHA.to_owned();
+    let config = &startup.config;
+    let mut screens = Vec::new();
+    let mut push = |name, (frame, body): (Frame, view::Body), sha: &str| {
+        screens.push((name, frame, body.into_rows(), sha.to_owned()));
+    };
+
+    for (name, environment) in [
+        ("select-staging", Environment::Staging),
+        ("select-production", Environment::Production),
+    ] {
+        push(
+            name,
+            selection_screen(config, environment, &preview_revision, width),
+            &sha,
+        );
+    }
+    push(
+        "select-editing",
+        selection_screen(
+            config,
+            Environment::Staging,
+            &Revision::Editing("feature/login".into()),
+            width,
+        ),
+        "",
+    );
+    let missing = Revision::Preview {
+        input: "missing".into(),
+        pin: Err(io::Error::other(
+            "Resolve revision \"missing\"\nfatal: ambiguous argument 'missing': unknown revision",
+        )),
+    };
+    push(
+        "select-error",
+        selection_screen(config, Environment::Staging, &missing, width),
+        "",
+    );
+
+    let (repo, _) = release_repo();
+    let repo_sha = resolve_commit(repo.path(), None).unwrap().full_sha;
+    git(repo.path(), &["tag", "v1.2.3"]);
+    let remote = &config.tag_publishing.remote;
+    let release_screen = |release: &release::Release| {
+        release.screen(remote, Environment::Staging.badge(), &repo_sha, width)
+    };
+    let mut bumps = release::Release::open(repo.path(), &repo_sha);
+    push("release-bumps", release_screen(&bumps), &repo_sha);
+    let mut entry = release::Release::open(repo.path(), &repo_sha);
+    for key in [
+        character('e'),
+        character('2'),
+        character('.'),
+        key(KeyCode::Enter),
+    ] {
+        entry.handle_key(key, remote);
+    }
+    push("release-entry-invalid", release_screen(&entry), &repo_sha);
+    bumps.handle_key(character('3'), remote);
+    push("release-publishing", release_screen(&bumps), &repo_sha);
+
+    let untagged = Review::new(Environment::Staging, config, commit, ReleasePlan::Untagged);
+    push("review-staging", untagged.screen(width), &sha);
+    let publish = ReleasePlan::Publish {
+        tag: "v1.2.4".into(),
+        remote: "release-mirror".into(),
+    };
+    let mut production = Review::new(Environment::Production, config, commit, publish);
+    push("review-production", production.screen(width), &sha);
+    production.confirming_production = true;
+    push("confirm-production", production.screen(width), &sha);
+
+    let request = production.request.clone();
+    push(
+        "progress",
+        deployment_screen(&request, DeploymentStage::Deploy, width),
+        &sha,
+    );
+    // Results render through the same paging as the live screen, scrolled to the top.
+    let result = |stage, error: Option<io::Error>| {
+        let page = result::result_page(&request, stage, error.as_ref(), (width, height), &mut 0);
+        (page.frame, page.rows)
+    };
+    let mut push = |name, (frame, rows): (Frame, Vec<view::Row>), sha: &str| {
+        screens.push((name, frame, rows, sha.to_owned()));
+    };
+    push(
+        "result-published",
+        result(DeploymentStage::Publish, None),
+        &sha,
+    );
+    push(
+        "result-publish-failed",
+        result(
+            DeploymentStage::Publish,
+            Some(io::Error::other(
+                "Publish release tag v1.2.4 to Git remote \"release-mirror\"\n\
+                 ! [rejected] v1.2.4 -> v1.2.4 (already exists)",
+            )),
+        ),
+        &sha,
+    );
+    push(
+        "result-unverified",
+        result(
+            DeploymentStage::Verify,
+            Some(io::Error::other(
+                "Verification command exited with status 65",
+            )),
+        ),
+        &sha,
+    );
+    push(
+        "result-failed",
+        result(
+            DeploymentStage::Upload,
+            Some(io::Error::other(
+                "Upload archive to \"release@prod.example.test\"",
+            )),
+        ),
+        &sha,
+    );
+    screens
+}
+
+/// Rows as the terminal shows them: soft rows continue the previous line.
+fn plain_rows(rows: &[view::Row]) -> String {
+    let mut text = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        if index != 0 && !row.is_soft() {
+            text.push('\n');
+        }
+        text.push_str(&row.plain());
+    }
+    text
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::new();
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character == '\x1b' {
+            if characters.next() == Some('[') {
+                for code in characters.by_ref() {
+                    if ('\x40'..='\x7e').contains(&code) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            plain.push(character);
+        }
+    }
+    plain
+}
+
+#[test]
+fn every_screen_fits_normal_and_narrow_widths_without_clipping() {
+    for (width, height) in [(120, 40), (100, 30), (80, 24), (64, 24), (48, 24), (36, 20)] {
+        let columns = usize::from(width);
+        for (name, frame, rows, sha) in screens((width, height)) {
+            let rows = frame.layout((width, height), &rows);
+            let context = format!("{name} at {width}x{height}");
+            for (index, row) in rows.iter().enumerate() {
+                assert!(
+                    row.width_in_cells() <= columns,
+                    "{context}: row {index} is too wide: {:?}",
+                    row.plain()
+                );
+                if row.is_soft() {
+                    assert_eq!(
+                        rows[index - 1].width_in_cells(),
+                        columns,
+                        "{context}: a soft wrap must follow a full row"
+                    );
+                }
+            }
+            let screen = plain_rows(&rows);
+            // Exact values are wrapped by the terminal, never clipped or broken by a newline.
+            assert!(screen.contains(&sha), "{context}:\n{screen}");
+            if name.starts_with("review") || name.starts_with("confirm") {
+                assert!(
+                    screen.contains("/srv/releases/customer-portal/current/blue-green/slot-b")
+                        || screen.contains("/srv/staging builds"),
+                    "{context}:\n{screen}"
+                );
+                assert!(screen.contains("release-mirror") || name == "review-staging");
+            }
+            // Every available action is listed in the footer, below the body.
+            let footer_start = screen.rfind(['─', '━']).unwrap();
+            for hint in &frame.hints {
+                assert!(
+                    screen[footer_start..].contains(&hint.plain()),
+                    "{context}: missing hint {:?}\n{screen}",
+                    hint.plain()
+                );
+            }
+            // From 48x24 up, every screen fills the terminal exactly, so the header never
+            // scrolls away. Smaller terminals may push the header off, never the footer.
+            if columns >= 48 && height >= 24 {
+                assert_eq!(rows.len(), usize::from(height), "{context}:\n{screen}");
+            }
+            let last_row = screen.trim_end().rsplit('\n').next().unwrap();
+            assert!(
+                frame
+                    .hints
+                    .iter()
+                    .any(|hint| last_row.contains(&hint.plain()))
+                    || frame
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| last_row.contains(status.as_str())),
+                "{context}: the footer must be the last row\n{screen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn styling_never_changes_the_text_and_respects_no_color() {
+    for width in [100, 40] {
+        let size = (width, 24);
+        for (name, frame, rows, _) in screens(size) {
+            let plain = frame.compose(Theme::PLAIN, size, &rows);
+            let full = frame.compose(Theme::FULL, size, &rows);
+            let no_color = frame.compose(Theme::NO_COLOR, size, &rows);
+            assert!(!plain.contains('\x1b'), "{name}");
+            assert!(full.contains("\x1b["), "{name}");
+            assert_eq!(strip_ansi(&full), plain, "{name}");
+            assert_eq!(strip_ansi(&no_color), plain, "{name}");
+            assert!(
+                !no_color.contains("38;5;"),
+                "{name}: NO_COLOR output uses color"
+            );
+        }
+    }
+}
+
+#[test]
+fn state_is_readable_without_color() {
+    let screens = screens((100, 30));
+    let text = |wanted: &str| {
+        let (_, frame, rows, _) = screens.iter().find(|(name, ..)| *name == wanted).unwrap();
+        frame.compose(Theme::PLAIN, (100, 30), rows)
+    };
+
+    let selection = text("select-production");
+    assert!(selection.contains("○ Staging"));
+    assert!(selection.contains("● Production"));
+    assert!(selection.contains("▲ PRODUCTION"));
+
+    let review = text("review-staging");
+    assert!(review.contains("● STAGING"));
+    assert!(review.contains("▸ d Deploy"));
+    assert!(!review.contains('━'));
+
+    let confirm = text("confirm-production");
+    assert!(confirm.contains(&"━".repeat(100)));
+    assert!(confirm.contains("▲ PRODUCTION   This deploys the pinned commit to production."));
+    assert!(confirm.contains("▸ y Confirm production"));
+
+    let progress = text("progress");
+    assert!(progress.contains("✓ Upload"));
+    assert!(progress.contains("▸ Deploy          Running deploy command…"));
+    assert!(progress.contains("· Verification"));
+
+    assert!(text("result-published").contains("✓ VERIFIED"));
+    assert!(text("result-unverified").contains("! UNVERIFIED"));
+    assert!(text("result-failed").contains("✗ DEPLOYMENT FAILED"));
+}
+
+/// Writes every screen at several sizes for visual review:
+/// `TAGWAKE_GALLERY=/some/dir cargo test gallery -- --ignored`
+#[test]
+#[ignore = "writes a visual gallery when TAGWAKE_GALLERY is set"]
+fn gallery() {
+    let Some(directory) = std::env::var_os("TAGWAKE_GALLERY") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    for (width, height) in [(100, 30), (80, 24), (48, 24), (36, 20)] {
+        let size_directory = directory.join(format!("{width}x{height}"));
+        std::fs::create_dir_all(&size_directory).unwrap();
+        for (name, frame, rows, _) in screens((width, height)) {
+            let screen = frame.compose(Theme::PLAIN, (width, height), &rows);
+            std::fs::write(
+                size_directory.join(format!("{name}.txt")),
+                screen.replace("\r\n", "\n"),
+            )
+            .unwrap();
+            let styled = frame.compose(Theme::FULL, (width, height), &rows);
+            std::fs::write(
+                size_directory.join(format!("{name}.ans")),
+                styled.replace("\r\n", "\n"),
+            )
+            .unwrap();
+        }
+    }
 }

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use tagwake::{resolve_commit, with_commit_archive};
 
-use crate::support::{assert_success, Fixture};
+use crate::support::{Fixture, assert_success};
 
 #[test]
 fn archives_reviewed_commit_after_ref_moves_in_a_dirty_worktree() {

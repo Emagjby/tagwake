@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use support::{assert_failure, assert_root, assert_success, Fixture};
+use support::{Fixture, assert_failure, assert_root, assert_success};
 
 const EXAMPLE_CONFIG: &str = include_str!("../examples/config.toml");
 
