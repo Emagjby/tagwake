@@ -2,6 +2,23 @@
 name = "tagwake"
 version = "0.1.0"
 edition = "2024"
+description = "Deploy a pinned Git commit over SSH and tag the release after verification."
+readme = "README.md"
+license = "MIT"
+keywords = ["deploy", "git", "release", "ssh", "tui"]
+categories = ["command-line-utilities", "development-tools"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "/docs/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/CODE_OF_CONDUCT.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
+    "/LICENSE*",
+]
 
 [dependencies]
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
