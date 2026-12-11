@@ -43,6 +43,12 @@ pub(super) fn show(
             }
         }
         details.push_str(&format!("Stage: {}\n", stage.name()));
+        if let (DeploymentStage::Verify, Some(tag)) = (stage, request.release_plan().tag()) {
+            details.push_str(&format!(
+                "No tag was created. Planned tag: {}\n\n",
+                terminal_text(tag),
+            ));
+        }
         if let Some(failure) = error
             .get_ref()
             .and_then(|error| error.downcast_ref::<CommandFailure>())

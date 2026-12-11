@@ -11,10 +11,14 @@ const PINNED_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 fn staging_deploy_sends_the_reviewed_snapshot() {
     let (result, requests, screen) = drive(&[key(KeyCode::Enter), character('d'), character('q')]);
 
-    result.unwrap();
+    assert_eq!(result.unwrap(), ExitCode::SUCCESS);
     assert_requested(&requests, &screen, Environment::Staging);
     assert_eq!(requests[0].release_plan(), &ReleasePlan::Untagged);
     assert!(screen.contains("Release tag: None (untagged)"));
+    assert!(screen.contains(&format!(
+        "Verified Staging\r\nSSH destination: {}\r\nPinned commit: {PINNED_SHA}\r\n",
+        target(Environment::Staging).ssh_destination,
+    )));
 }
 
 #[test]
@@ -190,31 +194,40 @@ fn command_failure_shows_stage_status_and_both_streams() {
 #[cfg(unix)]
 #[test]
 fn verifier_mismatch_shows_unverified_and_preserves_diagnostics() {
-    let (status, requests, screen) = drive_with(
-        &[key(KeyCode::Enter), character('d'), character('q')],
-        |request, report| {
-            report(DeploymentStage::Deploy);
-            report(DeploymentStage::Verify);
-            tagwake::verify_with_ssh(
-                fake_ssh(),
-                request.ssh_destination(),
-                r#"sh -c 'served=ffffffffffffffffffffffffffffffffffffffff
-                    if [ "$served" != "$1" ]; then
-                        printf "SHA mismatch: served %s\n" "$served" >&2
-                        exit 65
-                    fi' sh"#,
-                request.full_sha(),
-            )
-        },
-    );
+    let (repo, mut startup) = release_repo();
+    git(repo.path(), &["tag", "v1.2.2"]);
+    let pinned_sha = resolve_commit(repo.path(), None).unwrap().full_sha;
+    let revision = Revision::resolve(repo.path(), pinned_sha.clone());
+    setup_release_hooks(&mut startup, &pinned_sha);
+    startup.config.staging.verify_command =
+        r#"sh -c 'served=ffffffffffffffffffffffffffffffffffffffff
+            if [ "$served" != "$1" ]; then
+                printf "SHA mismatch: served %s\n" "$served" >&2
+                exit 65
+            fi' sh"#
+            .into();
+    let keys = [
+        character('t'),
+        character('3'),
+        character('l'),
+        character('d'),
+        character('q'),
+    ];
+    let (status, requests, screen) = drive_from(&startup, revision, &keys, |request, report| {
+        deploy_with_test_server(repo.path(), request, report)
+    });
 
     assert_eq!(status.unwrap(), ExitCode::FAILURE);
-    assert_requested(&requests, &screen, Environment::Staging);
-    assert!(screen.contains("Unverified Staging\r\nStage: Verification"));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].full_sha(), pinned_sha);
+    assert!(screen.contains(
+        "Unverified Staging\r\nStage: Verification\r\nNo tag was created. Planned tag: v1.2.3"
+    ));
     assert!(screen.contains("Exit status: 65"));
     assert!(screen.contains("SHA mismatch: served ffffffffffffffffffffffffffffffffffffffff"));
-    assert!(screen.contains(PINNED_SHA));
+    assert!(screen.contains(&format!("Pinned commit: {pinned_sha}\r\n")));
     assert!(!screen.contains("Verified Staging"));
+    assert!(git(repo.path(), &["tag", "--list", "v1.2.3"]).is_empty());
 }
 
 #[test]
@@ -690,24 +703,35 @@ fn failed_verification_and_untagged_deployment_create_no_tag() {
         repo.path(),
         &["remote", "add", "releases", remote.path().to_str().unwrap()],
     );
-    startup.config.staging.verify_command = "sh -c 'exit 47' sh".into();
-    let tagged = DeploymentRequest::new(
-        Environment::Staging,
-        &startup.config,
-        &pinned,
-        ReleasePlan::Publish {
-            tag: "v1.2.3".into(),
-            remote: "releases".into(),
-        },
-    );
-    let error = deploy_with_test_server(repo.path(), &tagged, &|stage| {
-        assert!(!matches!(
-            stage,
-            DeploymentStage::Tag | DeploymentStage::Publish
-        ));
-    })
-    .unwrap_err();
-    assert!(error.to_string().contains("Exit status: 47"), "{error}");
+    startup.config.tag_publishing.remote = "releases".into();
+    startup.config.staging.verify_command =
+        "sh -c 'echo service-unavailable >&2; exit 47' sh".into();
+    let revision = Revision::resolve(repo.path(), pinned.full_sha);
+    let mut keys = vec![character('t')];
+    keys.extend("1.2.3".chars().map(character));
+    keys.extend([
+        key(KeyCode::Enter),
+        character('p'),
+        character('d'),
+        character('q'),
+    ]);
+    let (status, _, screen) = drive_from(&startup, revision, &keys, |request, report| {
+        deploy_with_test_server(repo.path(), request, &|stage| {
+            assert!(!matches!(
+                stage,
+                DeploymentStage::Tag | DeploymentStage::Publish
+            ));
+            report(stage);
+        })
+    });
+
+    assert_eq!(status.unwrap(), ExitCode::FAILURE);
+    assert!(screen.contains(
+        "Unverified Staging\r\nStage: Verification\r\nNo tag was created. Planned tag: v1.2.3"
+    ));
+    assert!(screen.contains("Exit status: 47"));
+    assert!(screen.contains("stderr:\r\nservice-unavailable"));
+    assert!(!screen.contains("Verified Staging"));
     assert!(git(repo.path(), &["tag", "--list"]).is_empty());
     assert!(git(remote.path(), &["tag", "--list"]).is_empty());
 }
